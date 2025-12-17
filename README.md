@@ -79,10 +79,19 @@ Import required classes
 from photfdtd import Grid, Index, Ring, Waveguide, fdtd
 ```
 Photfdtd has 3 backends: numpy, torch and torch.cuda. The last one requires a GPU with CUDA support that can greatly accelerate the simulation.
-It is always recommended to use the torch.cuda backend to simulate a ring resonator.  
+It is always recommended to use the torch.cuda backend to simulate a ring resonator.
 Photfdtd有3个后端：numpy、torch和torch.cuda。其中torch.cuda需要支持CUDA的GPU，可以大大加速仿真。
 ```
 fdtd.set_backend("torch.cuda")
+# fdtd.set_backend("numpy")
+# fdtd.set_backend("torch")
+
+# One can also specify the data type of torch backend:
+# float32 requires less memory and is faster, while float64 is more accurate.
+# fdtd.set_backend("torch.float32")
+# fdtd.set_backend("torch.float64")
+# fdtd.set_backend("torch.cuda.float32")
+# fdtd.set_backend("torch.cuda.float64")
 ```
 
 ### Comparation between different backeends

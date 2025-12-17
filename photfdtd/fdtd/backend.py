@@ -95,7 +95,10 @@ def _replace_float(func):
                 processed_args.append(arg.numpy())
             elif hasattr(arg, 'device'):
                 # 其他torch张量 / Other torch tensors
-                processed_args.append(arg.detach().cpu().numpy())
+                try:
+                    processed_args.append(arg.detach().cpu().numpy())
+                except:
+                    processed_args.append(arg)
             else:
                 # 已经是numpy数组或其他类型 / Already numpy array or other types
                 processed_args.append(arg)

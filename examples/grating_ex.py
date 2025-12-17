@@ -36,7 +36,7 @@ if __name__ == "__main__":
     grid.plot_n()
     grid.save_fig()
     #
-    grid.run(save=True)
+    # grid.run(save=True)
     # # # 保存仿真结果
     grid.visualize()
 

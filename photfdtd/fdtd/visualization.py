@@ -43,7 +43,7 @@ def plot_structure(
         srccolor="C0",
         detcolor="C2",
         norm="linear",
-        show=False,  # default False to allow animate to be true
+        show=True,  # default False to allow animate to be true
         animate=False,  # True to see frame by frame states of grid while running simulation
         index=None,  # index for each frame of animation (visualize fn runs in a loop, loop variable is passed as index)
         save=False,  # True to save frames (requires parameters index, folder)
@@ -400,6 +400,7 @@ def plot_structure(
     # show if not animating
     if show:
         plt.show()
+        plt.close()
         
 def save_fig(grid,
              axis=None,
@@ -462,7 +463,7 @@ def save_fig(grid,
                                   show_energy=show_energy)
     else:
         raise ValueError("Unknown axis parameter.")
-
+    plt.show()
     plt.close()  # 清除画布
 
 def plot_n(grid,
@@ -530,7 +531,7 @@ def plot_n(grid,
     # 保存图片
     plt.savefig(fname='%s\\%s_%s=%d.png' % (filepath, 'index', axis, axis_index))
 
-    # plt.show()
+    plt.show()
     plt.clf()
     plt.close()
 
@@ -735,7 +736,8 @@ def dB_map(grid=None, folder=None, axis=None, field="E", field_axis="z",
     """
     print("Drawing dB map is not available currently.")
     return
-    # FIXME: 由于detector数据保存方式的修改，该函数目前无法使用。需要读取h5文件
+    # FIXME: not available currently because the way of saving detector data has changed to read from h5 file.
+    #  由于detector数据保存方式的修改，该函数目前无法使用。需要读取h5文件
     if not axis:
         # Tell which dimension to draw automatically
         dims_with_size_one = [i for i, size in enumerate(grid._grid.inverse_permittivity.shape) if size == 1]
@@ -913,6 +915,7 @@ def plot_field(grid=None, axis="y", axis_index=0, field="E", field_axis=None, fo
     else:
         fname = "%s//%s.png" % (folder, title)
     plt.savefig(fname=fname)
+    plt.show()
     plt.close()
 
 def plot_fieldtime(grid=None, folder=None, field_axis="z", field="E", index=None, index_3d=None, name_det=None):
@@ -1116,6 +1119,8 @@ def visualize_single_detector(grid,
     file_name = f"{name_det} profile"
     plt.savefig(os.path.join(grid.folder, f"{file_name}.png"))
 
+    plt.show()
+
     plt.close()
 
     return spectrum_freqs * 1e-12, spectrum
@@ -1137,10 +1142,13 @@ def visualize_detectors(grid,
         field_axis = conversions.letter_to_number(field_axis)
     # spectrums = bd.empty(grid._grid.detectors.shape)
     # names = bd.empty(grid._grid.detectors.shape)
+    spectrums = []
     for d in grid._grid.detectors:
         freqs, spectrum = visualize_single_detector(grid=grid, detector=d, field=field, field_axis=field_axis)
-        plt.plot(freqs, abs(spectrum), linestyle='-', label=d.name)
+        spectrums.append((spectrum))
     source, __, spectrum_source = grid.source_data()
+    for i in range(len(spectrums)):
+        plt.plot(freqs, abs(spectrums[i]), linestyle='-', label=d.name)
     spectrum_source = abs(spectrum_source)
     plt.plot(freqs, spectrum_source, linestyle='-', label=source.name)
 
@@ -1150,6 +1158,7 @@ def visualize_detectors(grid,
     plt.legend()
     file_name = "Spectrum of detectors"
     plt.savefig(os.path.join(grid.folder, f"{file_name}.png"))
+    plt.show()
     plt.close()
 
 def visualize(grid, axis: object = None, axis_index: int = None, field: str = "E", field_axis: str = None) -> None:

@@ -56,7 +56,8 @@ class TFF(Waveguide):
             z = int(grid._grid_zlength / 2)
 
         x, y, z = bd.full(layers, x), bd.full(layers, y), bd.full(layers, z)
-        xlength_l, ylength_l, zlength_l = bd.full(layers, xlength), bd.full(layers, ylength), bd.full(layers, zlength)
+        xlength_l, ylength_l, zlength_l = (
+            bd.full(layers, xlength), bd.full(layers, ylength), bd.full(layers, zlength))
         for i in range(len(xlength_l)):
             xlength_l[i] = int(xlength_l[i])
         ylength_l = bd.astype(ylength_l, int)

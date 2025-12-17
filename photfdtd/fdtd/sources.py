@@ -90,15 +90,16 @@ class PointSource:
             Hence it should be placed at a single coordinate tuple
             int the grid.
         """
-        self.grid = grid
-        self.grid.sources.append(self)
         if self.name is not None:
             if not hasattr(grid, self.name):
                 setattr(grid, self.name, self)
             else:
-                raise ValueError(
-                    f"The grid already has an attribute with name {self.name}"
-                )
+                print(f"The grid already has an attribute with name {self.name}")
+                return
+
+        self.grid = grid
+        self.grid.sources.append(self)
+
 
         try:
             (x,), (y,), (z,) = x, y, z
@@ -225,15 +226,16 @@ class LineSource:
             Hence the source spans the diagonal of the cube
             defined by the slices in the grid.
         """
-        self.grid = grid
-        self.grid.sources.append(self)
         if self.name is not None:
             if not hasattr(grid, self.name):
                 setattr(grid, self.name, self)
             else:
-                raise ValueError(
-                    f"The grid already has an attribute with name {self.name}"
-                )
+                print(f"The grid already has an attribute with name {self.name}")
+                return
+
+        self.grid = grid
+        self.grid.sources.append(self)
+
 
         self.x, self.y, self.z = self._handle_slices(x, y, z)
 
@@ -448,15 +450,15 @@ class PlaneSource:
             Hence the source spans the diagonal of the cube
             defined by the slices in the grid.
         """
-        self.grid = grid
-        self.grid.sources.append(self)
         if self.name is not None:
             if not hasattr(grid, self.name):
                 setattr(grid, self.name, self)
             else:
-                raise ValueError(
-                    f"The grid already has an attribute with name {self.name}"
-                )
+                print(f"The grid already has an attribute with name {self.name}")
+                return
+
+        self.grid = grid
+        self.grid.sources.append(self)
 
         self.x, self.y, self.z = self._handle_slices(x, y, z)
 
@@ -700,15 +702,16 @@ class SoftArbitraryPointSource:
             Hence it should be placed at a single coordinate tuple
             int the grid.
         """
-        self.grid = grid
-        self.grid.sources.append(self)
         if self.name is not None:
             if not hasattr(grid, self.name):
                 setattr(grid, self.name, self)
             else:
-                raise ValueError(
-                    f"The grid already has an attribute with name {self.name}"
-                )
+                print(f"The grid already has an attribute with name {self.name}")
+                return
+
+        self.grid = grid
+        self.grid.sources.append(self)
+
 
         try:
             (x,), (y,), (z,) = x, y, z
@@ -717,11 +720,11 @@ class SoftArbitraryPointSource:
         self.x, self.y, self.z = grid._handle_tuple((x, y, z))
 
         if self.name is not None:
-            detector_name += "_I"
+            self.name += "_I"
         else:
-            detector_name = None
+            self.name = None
 
-        self.current_detector = CurrentDetector(name=detector_name)
+        self.current_detector = CurrentDetector(name=self.name)
         grid[x, y, z] = self.current_detector
 
     def update_E(self):

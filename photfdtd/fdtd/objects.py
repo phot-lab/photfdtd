@@ -50,19 +50,21 @@ class Object:
             y: the y-location of the object in the grid
             z: the z-location of the object in the grid
         """
+        if self.name is not None:
+            if not hasattr(grid, self.name):
+                setattr(grid, self.name, self)
+            else:
+                print(f"The grid already has an attribute with name {self.name}")
+                return
+
         self.grid = grid
         self.grid.objects.append(self)
 
         if self.permittivity.dtype is bd.complex:
             self.grid.promote_dtypes_to_complex()
 
-        if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                raise ValueError(
-                    f"The grid already has an attribute with name {self.name}"
-                )
+
+
         self.x = self._handle_slice(x, max_index=self.grid.Nx)
         self.y = self._handle_slice(y, max_index=self.grid.Ny)
         self.z = self._handle_slice(z, max_index=self.grid.Nz)

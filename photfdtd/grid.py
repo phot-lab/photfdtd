@@ -5,6 +5,10 @@ import photfdtd.fdtd.constants as constants
 import photfdtd.fdtd.conversions as conversions
 import photfdtd.fdtd.visualization as viz
 
+# import matplotlib
+# TkAgg 是大多数 Python 安装的标准交互式后端
+# matplotlib.use('TkAgg')
+
 import matplotlib.pyplot as plt
 import numpy as np
 import os
@@ -12,7 +16,6 @@ from dataclasses import dataclass
 from typing import Optional
 import h5py
 import pickle
-
 
 @dataclass
 class Subregion:
@@ -151,7 +154,7 @@ class Grid:
 
     def _check_parameters(self,
                           x_start=None, x_end=None, y_start=None, y_end=None, z_start=None, z_end=None,
-                          object_to_check=None, name=None) -> None:
+                          object_to_check=None) -> None:
         """检查参数是否在网格范围内
         Check if the parameters are within the grid range.
         """
@@ -160,20 +163,37 @@ class Grid:
             x_start, x_end = obj.x, obj.xlength + obj.x
             y_start, y_end = obj.y, obj.ylength + obj.y
             z_start, z_end = obj.z, obj.zlength + obj.z
-            name = obj.name
 
         # 缓存网格长度
         grid_x, grid_y, grid_z = self._grid_xlength, self._grid_ylength, self._grid_zlength
 
-        if max(x_start, x_end) > grid_x or min(x_start, x_end) < 0:
-            raise ValueError("X range of %s (%i, %i) has exceeded the simulation region (0, %i)!"
-                             % (name, x_start, x_end, grid_x))
-        if max(y_start, y_end) > grid_y or min(y_start, y_end) < 0:
-            raise ValueError("Y range of %s (%i, %i) has exceeded the simulation region (0, %i)!"
-                             % (name, y_start, y_end, grid_y))
-        if max(z_start, z_end) > grid_z or min(z_start, z_end) < 0:
-            raise ValueError("Z range of %s (%i, %i) has exceeded the simulation region (0, %i)!"
-                             % (name, z_start, z_end, grid_z))
+        def clamp(v, upper):
+            if v is None:
+                return None
+            if v < 0:
+                return 0
+            if v > upper:
+                return upper
+            return v
+
+        x_start = clamp(x_start, grid_x)
+        x_end = clamp(x_end, grid_x)
+        y_start = clamp(y_start, grid_y)
+        y_end = clamp(y_end, grid_y)
+        z_start = clamp(z_start, grid_z)
+        z_end = clamp(z_end, grid_z)
+
+        if object_to_check:
+            object_to_check.x = x_start
+            object_to_check.xlength = x_end - x_start
+            object_to_check.y = y_start
+            object_to_check.ylength = y_end - y_start
+            object_to_check.z = z_start
+            object_to_check.zlength = z_end - z_start
+
+        return x_start, x_end, y_start, y_end, z_start, z_end
+
+
 
     def add_subregion(self,
                       subregions: list = None,
@@ -251,6 +271,7 @@ class Grid:
                 ] = fdtd.Object(permittivity=internal_object.permittivity, name=internal_object.name,
                                 background_index=internal_object.background_index,
                                 priority_matrix=internal_object.priority_matrix)
+
 
     def del_object(self, object: photfdtd.Waveguide):
         # TODO: unfinished, no use
@@ -404,7 +425,7 @@ class Grid:
             # x = x + xlength // 2
             # y = y + ylength // 2
             # z = z + zlength // 2
-            self._check_parameters(x, x, y, y, z, z)
+            x, x, y, y, z, z = self._check_parameters(x, x, y, y, z, z)
             self._grid[x, y, z] = fdtd.PointSource(period=period, amplitude=amplitude, phase_shift=phase_shift,
                                                    name=name, cycle=cycle, hanning_dt=hanning_dt, pulse_type=pulse_type,
                                                    pulse_length=pulse_length, offset=offset, polarization=polarization)
@@ -424,7 +445,7 @@ class Grid:
                 z_start = z
                 z_end = z + zlength
 
-            self._check_parameters(x_start, x_end, y_start, y_end, z_start, z_end, name=name)
+            x_start, x_end, y_start, y_end, z_start, z_end = self._check_parameters(x_start, x_end, y_start, y_end, z_start, z_end)
             if self._grid_zlength == 1:
                 self._grid[x_start: x_end, y_start: y_end] = fdtd.LineSource(period=period, amplitude=amplitude,
                                                                              phase_shift=phase_shift, name=name,
@@ -501,7 +522,7 @@ class Grid:
             if self._grid.time_steps_passed != 0:
                 time = self._grid.time_steps_passed
             else:
-                time = 100e-15
+                time = 1000e-15
         time = self._grid._handle_time(time)
 
         if source_name is not None:
@@ -574,7 +595,8 @@ class Grid:
         spectrum_freqs, fourier = fr.FFT(
             freq_window_tuple=[found_source.frequency - 2 * found_source.bandwidth,
                                found_source.frequency + 2 * found_source.bandwidth], )
-
+        if len(spectrum_freqs) == 0 or len(fourier) == 0:
+            spectrum_freqs, fourier = np.array(spectrum_freqs), np.array(fourier)
         spectrum = abs(fourier)
         # time
         time = bd.linspace(0, len(source_field), len(source_field)) * self._grid.time_step * 1e15
@@ -660,7 +682,7 @@ class Grid:
 
         file_name = "Source profile"
         plt.savefig(os.path.join(self.folder, f"{file_name}.png"))
-
+        plt.show()
         plt.close()
 
         return found_source, source_field, fourier
@@ -726,7 +748,7 @@ class Grid:
                 z_start = z
                 z_end = z + zlength
 
-            self._check_parameters(x_start, x_end, y_start, y_end, z_start, z_end, name=name)
+            x_start, x_end, y_start, y_end, z_start, z_end = self._check_parameters(x_start, x_end, y_start, y_end, z_start, z_end)
             self._grid[x_start: x_end, y_start: y_end, z_start: z_end] = fdtd.LineDetector(name=name)
 
         elif detector_type == 'blockdetector':

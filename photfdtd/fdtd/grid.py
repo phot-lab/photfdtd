@@ -27,9 +27,10 @@ from . import constants as const
 from .conversions import *
 
 # plot
-import matplotlib
-
-matplotlib.use('Agg')
+# import matplotlib
+# Note: Use 'Agg' backend for matplotlib to avoid the need for a display (useful for servers)
+# To display in jupyter, comment out the following line
+# matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 

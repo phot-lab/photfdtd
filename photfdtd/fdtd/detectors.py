@@ -56,15 +56,16 @@ class LineDetector:
             Hence the detector spans the diagonal of the cube
             defined by the slices in the grid.
         """
-        self.grid = grid
-        self.grid.detectors.append(self)
         if self.name is not None:
             if not hasattr(grid, self.name):
                 setattr(grid, self.name, self)
             else:
-                raise ValueError(
-                    f"The grid already has an attribute with name {self.name}"
-                )
+                print(f"The grid already has an attribute with name {self.name}")
+                return
+
+        self.grid = grid
+        self.grid.detectors.append(self)
+
 
         self.x, self.y, self.z = self._handle_slices(x, y, z)
         # 这样写的话线监视器必须平行于轴
@@ -286,15 +287,16 @@ class BlockDetector:
             Hence the detector spans the VOLUME of the cube
             defined by the slices in the grid.
         """
-        self.grid = grid
-        self.grid.detectors.append(self)
         if self.name is not None:
             if not hasattr(grid, self.name):
                 setattr(grid, self.name, self)
             else:
-                raise ValueError(
-                    f"The grid already has an attribute with name {self.name}"
-                )
+                print(f"The grid already has an attribute with name {self.name}")
+                return
+
+        self.grid = grid
+        self.grid.detectors.append(self)
+
 
         self.x, self.y, self.z = self._handle_slices(x, y, z)
 
@@ -501,15 +503,15 @@ class CurrentDetector:
             Hence the detector spans the VOLUME of the cube
             defined by the slices in the grid.
         """
-        self.grid = grid
-        self.grid.detectors.append(self)
         if self.name is not None:
             if not hasattr(grid, self.name):
                 setattr(grid, self.name, self)
             else:
-                raise ValueError(
-                    f"The grid already has an attribute with name {self.name}"
-                )
+                print(f"The grid already has an attribute with name {self.name}")
+                return
+
+        self.grid = grid
+        self.grid.detectors.append(self)
 
         self.x, self.y, self.z = self._handle_slices(x, y, z)
 
