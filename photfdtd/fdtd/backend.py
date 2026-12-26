@@ -21,6 +21,21 @@ preferred over ``float32`` for FDTD simulations, however, ``float32`` might
 give a significant performance boost.
 
 The ``cuda`` backends are only available for computers with a GPU.
+For real, contiguous CUDA fields, the time step uses fused kernels when
+NVRTC is available. Set PHOTFDTD_CUDA=0 to use ordinary PyTorch operations.
+CUDA grids use exact 16-bit inverse-permittivity IDs for up to 65536 unique
+coefficient triples. Reading grid.inverse_permittivity expands writable
+storage. Read grid.inverse_permittivity_region(index) for a compact slice.
+Set PHOTFDTD_CUDA_MATERIALS=0 before grid construction for dense storage.
+Pure PML half-steps use CUDA graphs. Set PHOTFDTD_CUDA_GRAPH=0 to disable.
+PHOTFDTD_CUDA_LAYOUT=soa selects experimental component-major CUDA fields
+for benchmarking. The public shape remains (Nx, Ny, Nz, 3), with noncontiguous
+strides in this mode. The standard interleaved layout is the default.
+
+Real contiguous NumPy and PyTorch CPU fields use bounded NumPy tiles by
+default. Set PHOTFDTD_CPU=numba to use the optional Numba parallel kernels
+for long runs (first use compiles them). Set NUMBA_NUM_THREADS before
+starting Python to limit workers. PHOTFDTD_CPU=0 uses the reference path.
 
 """
 # avoid duplicate library errors
@@ -31,7 +46,7 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 # Numpy Backend
 import numpy  # numpy has to be present
-from functools import wraps
+from functools import lru_cache, wraps
 
 # used only by test runner.
 # default must be idx 0.
@@ -50,22 +65,6 @@ numpy_float_dtypes = {
     getattr(numpy, "float64", numpy.float64),
     getattr(numpy, "float128", numpy.float64),
 }
-
-
-# Torch Backends (and flags)
-try:
-    import torch
-
-    torch.set_default_dtype(torch.float64)  # we need more precision for FDTD
-    try:  # we don't need gradients (for now)
-        torch._C.set_grad_enabled(False)  # type: ignore
-    except AttributeError:
-        torch._C._set_grad_enabled(False)
-    TORCH_AVAILABLE = True
-    TORCH_CUDA_AVAILABLE = torch.cuda.is_available()
-except ImportError:
-    TORCH_AVAILABLE = False
-    TORCH_CUDA_AVAILABLE = False
 
 
 # Base Class
@@ -164,7 +163,8 @@ class NumpyBackend(Backend):
     """ complex type for array """
 
     # methods
-    empty = staticmethod(numpy.empty)
+    def empty(self, shape, dtype=None, order="C", **kwargs):
+        return numpy.empty(shape, dtype=self.float if dtype is None else dtype, order=order, **kwargs)
 
     asarray = _replace_float(numpy.asarray)
 
@@ -271,11 +271,13 @@ class NumpyBackend(Backend):
     array = _replace_float(numpy.array)
     """ create an array from an array-like sequence """
 
-    ones = _replace_float(numpy.ones)
-    """ create an array filled with ones """
+    def ones(self, shape, dtype=None, order="C", **kwargs):
+        """Allocate directly at the selected precision."""
+        return numpy.ones(shape, dtype=self.float if dtype is None else dtype, order=order, **kwargs)
 
-    zeros = _replace_float(numpy.zeros)
-    """ create an array filled with zeros """
+    def zeros(self, shape, dtype=None, order="C", **kwargs):
+        """Allocate directly at the selected precision."""
+        return numpy.zeros(shape, dtype=self.float if dtype is None else dtype, order=order, **kwargs)
 
     meshgrid = staticmethod(numpy.meshgrid)
     """ create coordinate matrices from coordinate vectors """
@@ -337,12 +339,25 @@ class NumpyBackend(Backend):
             return numpy.void(arr_bytes)
     """convert data to void array for HDF5 storage"""
 
-# Torch Backend
-if TORCH_AVAILABLE:
-    import torch
+@lru_cache(maxsize=1)
+def _load_torch():
+    """Delay importing PyTorch and probing the driver until explicitly needed."""
+    global torch, TORCH_AVAILABLE, TORCH_CUDA_AVAILABLE, TorchBackend, TorchCudaBackend
+    try:
+        import torch
+    except ImportError:
+        TORCH_AVAILABLE = TORCH_CUDA_AVAILABLE = False
+        return
+
+    torch.set_default_dtype(torch.float64)
+    torch.set_grad_enabled(False)
+    TORCH_AVAILABLE = True
+    TORCH_CUDA_AVAILABLE = torch.cuda.is_available()
 
     class TorchBackend(Backend):
         """Torch Backend"""
+
+        __qualname__ = "TorchBackend"  # Preserve the public pickle path.
 
         # types
         abs = torch.abs
@@ -555,17 +570,19 @@ if TORCH_AVAILABLE:
         def array(self, arr, dtype=None):
             """create an array from an array-like sequence"""
             if dtype is None:
-                dtype = torch.get_default_dtype()
+                dtype = self.float
             if torch.is_tensor(arr):
-                return arr.clone().to(device="cpu", dtype=dtype)
+                return arr.to(device="cpu", dtype=dtype, copy=True)
             return torch.tensor(arr, device="cpu", dtype=dtype)
 
         # constructors
-        ones = staticmethod(torch.ones)
-        """ create an array filled with ones """
+        def ones(self, *size, dtype=None, **kwargs):
+            """Allocate directly at the selected precision."""
+            return torch.ones(*size, dtype=dtype or self.float, **kwargs)
 
-        zeros = staticmethod(torch.zeros)
-        """ create an array filled with zeros """
+        def zeros(self, *size, dtype=None, **kwargs):
+            """Allocate directly at the selected precision."""
+            return torch.zeros(*size, dtype=dtype or self.float, **kwargs)
 
         zeros_like = staticmethod(torch.zeros_like)
 
@@ -607,19 +624,22 @@ if TORCH_AVAILABLE:
 
         class TorchCudaBackend(TorchBackend):
             """Torch Cuda Backend"""
+
+            __qualname__ = "TorchCudaBackend"
+
             #TODO: max, abs?
             def ones(self, shape, dtype=None):
                 """create an array filled with ones"""
-                return torch.ones(shape, device="cuda", dtype=dtype)
+                return torch.ones(shape, device="cuda", dtype=dtype or self.float)
 
             def zeros(self, shape, dtype=None):
                 """create an array filled with zeros"""
-                return torch.zeros(shape, device="cuda", dtype=dtype)
+                return torch.zeros(shape, device="cuda", dtype=dtype or self.float)
 
             def empty(self, shape, dtype=None):
                 """create an uninitialized tensor on CUDA"""
                 if dtype is None:
-                    dtype = torch.get_default_dtype()
+                    dtype = self.float
                 return torch.empty(shape, device="cuda", dtype=dtype)
 
             @staticmethod
@@ -683,9 +703,9 @@ if TORCH_AVAILABLE:
             def array(self, arr, dtype=None):
                 """create an array from an array-like sequence"""
                 if dtype is None:
-                    dtype = torch.get_default_dtype()
+                    dtype = self.float
                 if torch.is_tensor(arr):
-                    return arr.clone().to(device="cuda", dtype=dtype)
+                    return arr.to(device="cuda", dtype=dtype, copy=True)
                 return torch.tensor(arr, device="cuda", dtype=dtype)
 
             # ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -722,6 +742,15 @@ if TORCH_AVAILABLE:
                         return arr_bytes
                     return numpy.void(arr_bytes)
 
+def __getattr__(name):
+    """Preserve direct imports of optional backend classes and availability flags."""
+    if name in {"torch", "TorchBackend", "TorchCudaBackend", "TORCH_AVAILABLE", "TORCH_CUDA_AVAILABLE"}:
+        _load_torch()
+        if name in globals():
+            return globals()[name]
+    raise AttributeError(name)
+
+
 ## Default Backend
 # this backend object will be used for all array/tensor operations.
 # the backend is changed by changing the class of the backend
@@ -754,7 +783,8 @@ def set_backend(name: str):
             - ``torch.cuda.float64``
 
     """
-    # perform checks
+    if name.startswith("torch"):
+        _load_torch()
     if name.startswith("torch") and not TORCH_AVAILABLE:
         raise RuntimeError("Torch backend is not available. Is PyTorch installed?")
     if name.startswith("torch.cuda") and not TORCH_CUDA_AVAILABLE:

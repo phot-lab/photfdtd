@@ -1,211 +1,107 @@
+import math
+
 import numpy as np
 import scipy.sparse as sps
-import time
-import math
+
 from photfdtd.fdtd import constants
+from .solve import solve
+
 
 def calculate_s(vect, k0=None, n=1, sigmaE_max=None):
-    # 计算参数s
-    # n: background index
-    # TODO: 究竟如何处理sigmaE_max能让solve的结果与lumerical一致？
-    # k0 *= 10 ** 6
-    # m为单位
+    """Complex stretch for the staggered electric and magnetic PML grids."""
     omega = constants.c * k0
-    # sigmaE_max = 40
+    distance = np.max(np.abs(vect))
     if sigmaE_max is None:
-        # 1e-10是反射系数R
-        sigmaE_max = (3 / 2) * constants.eps0 * constants.c * n * math.log(1 / 1e-10) / max(abs(vect))
-        # sigmaE_max = 40
-    sigmaE = sigmaE_max * (vect / max(abs(vect))) ** 2
-
-    # 测试
-    # sigmaE *= 1e12
-    # omega *= 1e-6
-
+        sigmaE_max = 1.5 * constants.eps0 * constants.c * n * math.log(1 / 1e-10) / distance
+    sigmaE = sigmaE_max * (vect / distance) ** 2
     return 1 - 1j * sigmaE / (omega * constants.eps0 * n ** 2)
+
+
+def _derivatives(nx, ny, spacing, k0, background, dtype, low, high, *, along_x):
+    """Build both staggered derivatives directly from one-dimensional profiles."""
+    length = nx if along_x else ny
+    stride = 1 if along_x else nx
+    forward = np.full(length, 1 / spacing, dtype=dtype)
+    backward = forward.copy()
+    for (boundary, width), reverse in ((low, False), (high, True)):
+        if boundary != "pml":
+            continue
+        if width is None or not 0 < width <= length:
+            raise ValueError(f"PML width must be between 1 and {length} cells")
+        depth = np.arange(width, 0, -1, dtype=float)
+        if reverse:
+            depth = depth[::-1]
+        region = slice(-width, None) if reverse else slice(0, width)
+        forward[region] *= 1 / calculate_s((depth - 0.5) * spacing, k0, background)
+        backward[region] *= 1 / calculate_s(depth * spacing, k0, background)
+
+    # Fortran flattening makes x the unit-stride direction. Preserve the
+    # original stencil at row boundaries and use the *row* weight on both
+    # diagonals of each derivative, including its backward half-step.
+    if along_x:
+        forward = np.tile(forward, ny)
+        backward = np.tile(backward, ny)
+    else:
+        forward = np.repeat(forward, nx)
+        backward = np.repeat(backward, nx)
+    shape = (nx * ny, nx * ny)
+    plus = sps.diags((-forward, forward[:-stride]), (0, stride), shape=shape, format="csr")
+    minus = sps.diags((backward, -backward[stride:]), (0, -stride), shape=shape, format="csc")
+    return plus, minus
+
+
+def _permittivity(component, dtype, *, inverse=False):
+    # Match scalar n[i,j] ** 2 promotion, including NumPy 1.x float16 input.
+    power_dtype = np.asarray(component[0, 0] ** 2).dtype
+    values = np.square(component.ravel(order="F"), dtype=power_dtype)
+    if inverse:
+        values = 1.0 / values
+    return sps.diags(values, format="csr", dtype=dtype)
 
 
 def eigen_build(k0, n, dx, dy, x_boundary_low=None, y_boundary_low=None, x_thickness_low=0, y_thickness_low=0,
                 x_boundary_high=None, y_boundary_high=None, x_thickness_high=0, y_thickness_high=0,
                 background_index=1):
-    """
+    """Assemble the transverse Maxwell operator and field reconstruction matrices."""
+    n = np.asarray(n)
+    nx, ny, _ = n.shape
+    x_low = (x_boundary_low, x_thickness_low)
+    x_high = (x_boundary_high, x_thickness_high)
+    y_low = (y_boundary_low, y_thickness_low)
+    y_high = (y_boundary_high, y_thickness_high)
+    has_pml = any(side[0] == "pml" for side in (x_low, x_high, y_low, y_high))
+    dtype = np.complex128 if has_pml or np.iscomplexobj(n) else np.float64
 
-    @param k0: 波矢（单位um）
-    @param n: 折射率
-    @param dx: x方向单位长度（um）
-    @param dy: y方向单位长度（um）
-    @param x_boundary: x边界条件 str = "zero", "pml"
-    @param y_boundary: y边界条件
-    @param thickness: 边界厚度
-    @return:
-    """
-    # TODO: 周期边界条件、对称边界条件
-    # 关于pml边界的部分：Chin-Ping Yu and Hung-Chun Chang, "Yee-mesh-based finite difference eigenmode solver with
-    # PML absorbing boundary conditions for optical waveguides and photonic crystal fibers,"
-    # Opt. Express 12, 6165-6177 (2004) https://doi.org/10.1364/OPEX.12.006165
-    # 添加于2023.12.03 by JiaTao
-    # 似乎我们设置的xpml边界被放在了y方向，而ypml边界放在了x方向，不知道原因。因此我们只是简单交换xthickness与ythickness
-    # FIXME: 根据文献，Ax和Bx应该是不一样的
-    x_thickness_low, x_thickness_high, x_boundary_low, x_boundary_high, y_thickness_low, y_thickness_high, \
-    y_boundary_low, y_boundary_high = y_thickness_low, y_thickness_high, y_boundary_low, y_boundary_high, \
-                                      x_thickness_low, x_thickness_high, x_boundary_low, x_boundary_high
+    # Solve supplies a transposed cross section, so the physical x and y
+    # boundaries select the second and first matrix coordinates respectively.
+    Ax, Cx = _derivatives(nx, ny, dx, k0, background_index, dtype, y_low, y_high, along_x=True)
+    Ay, Cy = _derivatives(nx, ny, dy, k0, background_index, dtype, x_low, x_high, along_x=False)
+    epsx = _permittivity(n[..., 0], dtype)
+    epsy = _permittivity(n[..., 1], dtype)
+    epszi = _permittivity(n[..., 2], dtype, inverse=True)
 
-    # lets find out size of grid and construct some finite difference operators
-    # These can take different forms depending on the user inputed boundarys
-    # These operators also need boundaries
-    # It's important to transpose nx and ny
-    nx, ny, dummy = np.shape(n)
-    print('Assembling matrix for {} grid points...\n'.format(nx * ny))
-
-    # construct finite difference operators single row of FD grid
-    # Ax_temp = ( - bd.eye(nx, k = 0) + bd.eye(nx, k = 1) ) / dx
-    # Ax = sps.block_diag([Ax_temp for i in range(ny)], format='csr')
-    Ax = (- sps.eye(nx * ny, k=0, format="csr") + sps.eye(nx * ny, k=1, format="csr")) / dx
-    Ay = (- sps.eye(nx * ny, k=0, format="csr") + sps.eye(nx * ny, k=nx, format="csr")) / dy
-    # if x_boundary_low or x_boundary_high == 'periodic':
-    #     pass
-    #     # Ux_temp[nx - 1, 0] = 1. / dx
-    #
-    # if y_boundary_low or y_boundary_high == 'periodic':
-    #     pass
-    #     # This boundary needs a bit more thought although my intuition says its
-    #     # just a wrap around
-    #     Ay = Ay + sps.eye(nx * ny, k=-(nx - 1) * ny) / dy
-
-    # This statement is kind of confusing but is the equivilent to doing a tensor
-    # contraction. So each row operation is apended to the diagonals of a larger
-    # matrix so we can operate on the whole grid at once.
-    # sps.block_diag：从提供的矩阵构建对角稀疏矩阵。 即将矩阵一个接一个放在对角线上，与spdiags不一样
-    # 这是为了将非方阵转为方阵
-
-    if x_boundary_low or x_boundary_high or y_boundary_low or y_boundary_high == "pml":
-        Ax = Ax.astype("complex")
-        Ay = Ay.astype("complex")
-
-        Cx = -Ax.transpose()
-        Cy = -Ay.transpose()
-        # 处理x_boundary
-        if x_boundary_low == "pml":
-            s = calculate_s(vect=np.arange(x_thickness_low - 0.5, -0.5, -1.0) * dx, k0=k0, n=background_index)
-            s_for_C = calculate_s(vect=np.arange(x_thickness_low, 0, -1.0) * dx, k0=k0, n=background_index)
-            for i in range(ny):
-                Ax[nx * i: nx * i + x_thickness_low, :] = Ax[nx * i: nx * i + x_thickness_low, :] / s[:, np.newaxis]
-                Cx[nx * i: nx * i + x_thickness_low, :] = Cx[nx * i: nx * i + x_thickness_low, :] / s_for_C[:,
-                                                                                                    np.newaxis]
-
-        if x_boundary_high == "pml":
-            s = calculate_s(vect=np.arange(x_thickness_high - 0.5, -0.5, -1.0) * dx, k0=k0, n=background_index)
-            s_for_C = calculate_s(vect=np.arange(x_thickness_high, 0, -1.0) * dx, k0=k0, n=background_index)
-            s_flip = np.flip(s)
-            s_for_C_flip = np.flip(s_for_C)
-            for i in range(ny):
-                Ax[nx * (i + 1) - x_thickness_high: nx * (i + 1), :] = Ax[nx * (i + 1) - x_thickness_high: nx * (i + 1),
-                                                                       :] / s_flip[:, np.newaxis]
-                Cx[nx * (i + 1) - x_thickness_high: nx * (i + 1), :] = Cx[nx * (i + 1) - x_thickness_high: nx * (i + 1),
-                                                                       :] / s_for_C_flip[:, np.newaxis]
-
-        # y_boundary
-        if y_boundary_low == "pml":
-            s = calculate_s(vect=np.arange(y_thickness_low - 0.5, -0.5, -1.0) * dy, k0=k0, n=background_index)
-            s_for_C = calculate_s(vect=np.arange(y_thickness_low, 0, -1.0) * dy, k0=k0, n=background_index)
-            for i in range(ny):
-                if i < y_thickness_low:
-                    Ay[nx * i:nx * (i + 1), :] = Ay[nx * i:nx * (i + 1), :] / s[i]
-                    Cy[nx * i:nx * (i + 1), :] = Cy[nx * i:nx * (i + 1), :] / s_for_C[i]
-
-        if y_boundary_high == "pml":
-            s = calculate_s(vect=np.arange(y_thickness_high - 0.5, -0.5, -1.0) * dy, k0=k0, n=background_index)
-            s_for_C = calculate_s(vect=np.arange(y_thickness_high, 0, -1.0) * dy, k0=k0, n=background_index)
-            for i in range(ny):
-                if i > ny - y_thickness_high - 1:
-                    Ay[nx * i:nx * (i + 1), :] = Ay[nx * i:nx * (i + 1), :] / s[ny - i - 1]
-                    Cy[nx * i:nx * (i + 1), :] = Cy[nx * i:nx * (i + 1), :] / s_for_C[ny - i - 1]
-
-        # Bx = Ax
-        # By = Ay
-
-        # 处理Cx
-        # s = calculate_s(vect=bd.arange(x_thickness, 0, -1.0), k0=k0)
-        # s_flip = bd.flip(s)
-        # for i in range(nx):
-        #     Cx[nx * i: nx * i + x_thickness, :] = Cx[nx * i: nx * i + x_thickness, :] / s[:, bd.newaxis]
-        #     Cx[nx * (i + 1) - x_thickness: nx * (i + 1), :] = Cx[nx * (i + 1) - x_thickness: nx * (i + 1), :] / s_flip[
-        #                                                                                                         :,
-        #                                                                                                         bd.newaxis]
-
-        # 处理Cy
-        # s = calculate_s(vect=bd.arange(y_thickness, 0, -1.0), k0=k0)
-        # for i in range(nx):
-        #     if i < y_thickness:
-        #         Cy[nx * i:nx * (i + 1), :] = Cy[nx * i:nx * (i + 1), :] / s[i]
-        #     elif i > ny - y_thickness - 1:
-        #         Cy[nx * i:nx * (i + 1), :] = Cy[nx * i:nx * (i + 1), :] / s[ny - i - 1]
-
-        # Dx = Cx
-        # Dy = Cy
-
-    # %% Now we can construct all the other operators
-    else:
-        # zero value boundary
-        Cx = - Ax.transpose()
-        Cy = - Ay.transpose()
-
-    I = sps.eye(nx * ny, dtype=Ax.dtype)
-
-    # We then build relative permitivity tensors
-    epsx = np.empty(nx * ny, dtype=Ax.dtype)
-    epsy = np.empty(nx * ny, dtype=Ax.dtype)
-    epszi = np.empty(nx * ny, dtype=Ax.dtype)
-
-    count = 0
-    for j in range(0, ny):
-        for i in range(0, nx):
-            epsx[count] = n[i, j, 0] ** 2
-            epsy[count] = n[i, j, 1] ** 2
-            epszi[count] = 1. / n[i, j, 2] ** 2
-            count = count + 1
-    # 把eps展成了一维数组，再用spdiags把它们放在对角线上
-
-    epsx = sps.spdiags(epsx, 0, nx * ny, nx * ny, format='csr')
-    epsy = sps.spdiags(epsy, 0, nx * ny, nx * ny, format='csr')
-    epszi = sps.spdiags(epszi, 0, nx * ny, nx * ny, format='csr')
-
-    # Now we need to construct the full operator matrices
-    t = time.time()
-    Pxx = (- Ax * epszi * Cy * Cx * Ay / k0 ** 2
-           + (k0 ** 2 * I + Ax * epszi * Cx) * (epsx + Cy * Ay / k0 ** 2))
-
-    Pyy = (- Ay * epszi * Cx * Cy * Ax / k0 ** 2
-           + (k0 ** 2 * I + Ay * epszi * Cy) * (epsy + Cx * Ax / k0 ** 2))
-
-    Pxy = (Ax * epszi * Cy * (epsy + Cx * Ax / k0 ** 2)
-           - (k0 ** 2 * I + Ax * epszi * Cx) * Cy * Ax / k0 ** 2)
-
-    Pyx = (Ay * epszi * Cx * (epsx + Cy * Ay / k0 ** 2)
-           - (k0 ** 2 * I + Ay * epszi * Cy) * Cx * Ay / k0 ** 2)
-
-    print('Eigen building is done (after {} secs).'.format(time.time() - t))
-
-    # Ok we should be able to do the final assembly now !!!
-    P = sps.vstack([sps.hstack([Pxx, Pxy]), sps.hstack([Pyx, Pyy])])
-
-    return P, {'epsx': epsx, 'epsy': epsy, 'epszi': epszi,
-               'ux': Ax, 'uy': Ay, 'vx': Cx, 'vy': Cy}
-    # solve(P, )
-
-
-def solve(P, beta_trial, E_trial=None, neigs=1):
-    """
-	Solves eigenproblem and returns beta and the transverse E-feilds
-	"""
-    print('Solving eigenmodes on CPU')
-    t = time.time()
-
-    beta_squared, E = linalg.eigs(P, neigs, sigma=beta_trial ** 2, v0=E_trial)
-
-    Ex, Ey = np.split(E, 2)
-
-    Ex, Ey = np.transpose(Ex), np.transpose(Ey)
-    print('{} secs later we have the final solution.'.format(time.time() - t))
-
-    return beta_squared ** 0.5, Ex, Ey
+    # The fourth-order products in the block expansion cancel up to
+    # [Cx, Cy]. Retain this commutator exactly, including at PML seams.
+    k2 = k0 ** 2
+    xz = Ax @ epszi
+    yz = Ay @ epszi
+    Pxx = k2 * epsx + Cy @ Ay + xz @ Cx @ epsx
+    Pxy = xz @ Cy @ epsy - Cy @ Ax
+    Pyx = yz @ Cx @ epsx - Cx @ Ay
+    Pyy = k2 * epsy + Cx @ Ax + yz @ Cy @ epsy
+    if has_pml:
+        # Without PML both backward differences are polynomials in the
+        # same shift. With stretching, the row weights can break commutation.
+        commutator = (Cx @ Cy - Cy @ Cx) / k2
+        if commutator.nnz:
+            x_correct = xz @ commutator
+            y_correct = yz @ commutator
+            Pxx += x_correct @ Ay
+            Pxy -= x_correct @ Ax
+            Pyx += y_correct @ Ay
+            Pyy -= y_correct @ Ax
+    operator = sps.bmat([[Pxx, Pxy], [Pyx, Pyy]], format="csr")
+    if has_pml:
+        operator._photfdtd_shape = (ny, nx)
+    return operator, {"epsx": epsx, "epsy": epsy, "epszi": epszi,
+                      "ux": Ax, "uy": Ay, "vx": Cx, "vy": Cy}

@@ -23,6 +23,7 @@ from .typing_ import Tuple, Number, Tensorlike
 
 # relative
 from .backend import backend as bd
+from . import _cpu, _cuda, _materials
 from . import constants as const
 from .conversions import *
 
@@ -110,28 +111,39 @@ class Grid:
         # timestep of the simulation original: self.time_step = self.courant_number * self.grid_spacing / const.c
         # self.time_step = 0.99 / (const.c * sqrt(1 / grid_spacing_x ** 2 + 1 / grid_spacing_y ** 2 + 1 /
         # grid_spacing_z ** 2))
-        self.time_step = 0.99 / (
-                const.c * sqrt(int(self.Nx > 1) / grid_spacing_x ** 2 + int(self.Ny > 1) / grid_spacing_y ** 2 + int(
-            self.Nz > 1) / grid_spacing_z ** 2))
+        self.time_step = 0.99 / (const.c * sqrt(
+            int(self.Nx > 1) / self.grid_spacing_x ** 2
+            + int(self.Ny > 1) / self.grid_spacing_y ** 2
+            + int(self.Nz > 1) / self.grid_spacing_z ** 2
+        ))
         # self.time_step = self.courant_number * self.grid_spacing / const.c
         # save electric and magnetic field
-        self.E = bd.zeros((self.Nx, self.Ny, self.Nz, 3))
-        self.H = bd.zeros((self.Nx, self.Ny, self.Nz, 3))
+        if (os.environ.get("PHOTFDTD_CUDA_LAYOUT") == "soa"
+                and bd.__class__.__name__ == "TorchCudaBackend"):
+            self.E = bd.zeros((3, *self.shape)).movedim(0, -1)
+            self.H = bd.zeros((3, *self.shape)).movedim(0, -1)
+        else:
+            self.E = bd.zeros((*self.shape, 3))
+            self.H = bd.zeros((*self.shape, 3))
 
         # save the inverse of the relative permittiviy and the relative permeability
         # these tensors can be anisotropic!
 
         if bd.is_array(permittivity) and len(permittivity.shape) == 3:
             permittivity = permittivity[:, :, :, None]
-        self.inverse_permittivity = bd.ones((self.Nx, self.Ny, self.Nz, 3)) / bd.array(
-            permittivity, dtype=bd.float
-        )
+        self._material_ids = self._material_table = None
+        self._inverse_permittivity = None
+        if not _materials.initialize(self, permittivity):
+            self._inverse_permittivity = bd.ones(self.E.shape, dtype=bd.float)
+            self._inverse_permittivity /= bd.array(permittivity, dtype=bd.float)
 
         if bd.is_array(permeability) and len(permeability.shape) == 3:
             permeability = permeability[:, :, :, None]
-        self.inverse_permeability = bd.ones((self.Nx, self.Ny, self.Nz, 3)) / bd.array(
-            permeability, dtype=bd.float
-        )
+        # Uniform media only need one magnetic coefficient until the caller
+        # requests a writable array. The stepper broadcasts it directly.
+        mu_shape = (1,) if isinstance(permeability, Number) else self.H.shape
+        self._inverse_permeability = bd.ones(mu_shape, dtype=bd.float)
+        self._inverse_permeability /= bd.array(permeability, dtype=bd.float)
 
         # Priority matrix of the grid, default to be a all-zero matrix, indicates the background of the sim region.
         self.priority = bd.zeros((self.Nx, self.Ny, self.Nz))
@@ -153,6 +165,56 @@ class Grid:
 
         # folder path to store the simulation
         self.folder = folder
+        self.animate = False
+
+    def __setstate__(self, state):
+        """Read grids saved before lazy materialization of uniform media."""
+        state.setdefault("_material_ids", None)
+        state.setdefault("_material_table", None)
+        if "inverse_permittivity" in state:
+            state["_inverse_permittivity"] = state.pop("inverse_permittivity")
+        if "inverse_permeability" in state:
+            state["_inverse_permeability"] = state.pop("inverse_permeability")
+        self.__dict__.update(state)
+
+    def inverse_permittivity_region(self, index):
+        """Read spatial slices without expanding an entire CUDA material map."""
+        if self._material_ids is not None:
+            return _materials.expand(self._material_ids[index], self._material_table)
+        return self._inverse_permittivity[index]
+
+    def minimum_inverse_permittivity(self):
+        if self._material_ids is not None:
+            return _materials.minimum(self._material_ids, self._material_table)
+        return self._inverse_permittivity.min()
+
+    @property
+    def inverse_permittivity(self):
+        """Public writes require a persistent, independently writable tensor."""
+        if self._material_ids is not None:
+            self.inverse_permittivity = self.inverse_permittivity_region(...)
+        return self._inverse_permittivity
+
+    @inverse_permittivity.setter
+    def inverse_permittivity(self, value):
+        self._inverse_permittivity = value
+        self._material_ids = self._material_table = None
+
+    @property
+    def inverse_permeability(self):
+        """Writable per-component magnetic coefficients, expanded on demand."""
+        value = self._inverse_permeability
+        if getattr(value, "shape", None) == (1,):
+            shape = self.shape + (3,)
+            if hasattr(value, "expand"):
+                self._inverse_permeability = value.expand(shape).clone()
+            else:
+                self._inverse_permeability = value.repeat(self.Nx * self.Ny * self.Nz * 3).reshape(shape)
+        return self._inverse_permeability
+
+    @inverse_permeability.setter
+    def inverse_permeability(self, value):
+        self._inverse_permeability = value
 
     def _handle_distance(self, distance: Number, axis: "x") -> int:
         """transform a distance to an integer number of gridpoints"""
@@ -440,28 +502,22 @@ class Grid:
 
     def update_E(self):
         """update the electric field by using the curl of the magnetic field"""
-
-        # update boundaries: step 1
-        for boundary in self.boundaries:
-            boundary.update_phi_E(dx=self.grid_spacing_x, dy=self.grid_spacing_y, dz=self.grid_spacing_z)
-
-        curl = self.curl_H_with_nonuniform_grid(self.H)
-        # Before: self.E += self.courant_number * self.inverse_permittivity * curl
-        self.E += const.c * self.time_step * self.inverse_permittivity * curl
-
-        # update objects
-        # for obj in self.objects:
-        #     # 在添加波导后，fdtd会把波导区域中grid.inverse_permittivity设为0，这样波导区域内电磁场的更新就被放在了这里
-        #       Edited in 2023/12/25 by Tao Jia. Now the inverse permittivity of objects is added into the grid.
-        #     obj.update_E(curl)
-
-        # update boundaries: step 2
-        for boundary in self.boundaries:
-            boundary.update_E()
+        scale = const.c * self.time_step
+        if not (_cuda.update(self, electric=True, scale=scale)
+                or _cpu.update(self, electric=True, scale=scale)):
+            for boundary in self.boundaries:
+                boundary.update_phi_E(dx=self.grid_spacing_x, dy=self.grid_spacing_y, dz=self.grid_spacing_z)
+            curl = self.curl_H_with_nonuniform_grid(self.H)
+            curl *= scale * self.inverse_permittivity
+            self.E += curl
+            for boundary in self.boundaries:
+                boundary.update_E()
 
         # add sources to grid:
         for src in self.sources:
             src.update_E()
+        if hasattr(self, "_symmetry"):
+            self._symmetry.apply(self.E, electric=True)
 
         # detect electric field
         for det in self.detectors:
@@ -469,27 +525,22 @@ class Grid:
 
     def update_H(self):
         """update the magnetic field by using the curl of the electric field"""
-
-        # update boundaries: step 1
-        for boundary in self.boundaries:
-            boundary.update_phi_H(dx=self.grid_spacing_x, dy=self.grid_spacing_y, dz=self.grid_spacing_z)
-
-        curl = self.curl_E_with_nonuniform_grid(self.E)
-        # Before: self.H -= self.courant_number * self.inverse_permeability * curl
-        # self.H -= self.time_step * self.inverse_permeability * curl / sqrt(const.mu0)
-        self.H -= const.c * self.time_step * self.inverse_permeability * curl
-
-        # # update objects
-        # for obj in self.objects:
-        #     obj.update_H(curl)
-
-        # update boundaries: step 2
-        for boundary in self.boundaries:
-            boundary.update_H()
+        scale = const.c * self.time_step
+        if not (_cuda.update(self, electric=False, scale=scale)
+                or _cpu.update(self, electric=False, scale=scale)):
+            for boundary in self.boundaries:
+                boundary.update_phi_H(dx=self.grid_spacing_x, dy=self.grid_spacing_y, dz=self.grid_spacing_z)
+            curl = self.curl_E_with_nonuniform_grid(self.E)
+            curl *= scale * self._inverse_permeability
+            self.H -= curl
+            for boundary in self.boundaries:
+                boundary.update_H()
 
         # add sources to grid:
         for src in self.sources:
             src.update_H()
+        if hasattr(self, "_symmetry"):
+            self._symmetry.apply(self.H, electric=False)
 
         # detect electric field
         for det in self.detectors:
@@ -541,12 +592,12 @@ class Grid:
         else:
             raise KeyError("maximum number of indices for the grid is 3")
 
-        attr._register_grid(
-            grid=self,
-            x=self._handle_single_key(x, "x"),
-            y=self._handle_single_key(y, "y"),
-            z=self._handle_single_key(z, "z"),
-        )
+        x = self._handle_single_key(x, "x")
+        y = self._handle_single_key(y, "y")
+        z = self._handle_single_key(z, "z")
+        if hasattr(self, "_symmetry") and hasattr(attr, "polarization"):
+            self._symmetry.validate_source((x, y, z), attr.polarization)
+        attr._register_grid(grid=self, x=x, y=y, z=z)
 
     def __repr__(self):
         return (

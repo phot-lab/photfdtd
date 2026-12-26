@@ -76,14 +76,14 @@ class Boundary:
             return s
         raise ValueError("Invalid grid indexing used for boundary")
 
-    def update_phi_E(self):
+    def update_phi_E(self, dx=None, dy=None, dz=None):
         """ Update convolution [phi_E]
 
         Note:
             this method is called *before* the electric field is updated
         """
 
-    def update_phi_H(self):
+    def update_phi_H(self, dx=None, dy=None, dz=None):
         """ Update convolution [phi_H]
 
         Note:
@@ -103,17 +103,9 @@ class Boundary:
         Note:
             this method is called *after* the grid fields are updated
         """
-    def promote_dtypes_to_complex(self):
-        self.phi_E = bd.complex(self.phi_E)
-        self.phi_H = bd.complex(self.phi_H)
 
-        self.psi_Ex = bd.complex(self.psi_Ex)
-        self.psi_Ey = bd.complex(self.psi_Ey)
-        self.psi_Ez = bd.complex(self.psi_Ez)
-        
-        self.psi_Hx = bd.complex(self.psi_Hx)
-        self.psi_Hy = bd.complex(self.psi_Hy)
-        self.psi_Hz = bd.complex(self.psi_Hz)
+    def promote_dtypes_to_complex(self):
+        """Stateless boundaries have no history to convert."""
 
     def __repr__(self):
         return f"PML(name={repr(self.name)})"
@@ -251,43 +243,6 @@ class PML(Boundary):
 
         self.a = a
 
-    def _set_locations(self):
-        """ helper function
-
-        sets:
-            self.loc: the location of the PML
-            self.locx: the location of the PML (only x coordinates)
-            self.locy: the location of the PML (only y coordinates)
-            self.locz: the location of the PML (only z coordinates)
-        """
-        raise NotImplementedError
-
-    def _set_shape(self):
-        """ helper function
-
-        sets:
-            self.shape: the shape of the PML
-        """
-        raise NotImplementedError
-
-    def _set_sigmaE(self):
-        """ helper function
-
-        sets:
-            self.sigmaE: the electric conductivity (responsible for the absorption) of
-                the PML
-        """
-        raise NotImplementedError
-
-    def _set_sigmaH(self):
-        """ helper function
-
-        sets:
-            self.sigmaH: the magnetic conductivity (responsible for the absorption) of
-                the PML
-        """
-        raise NotImplementedError
-
     def _sigma(self, vect: Tensorlike):
         """ create a cubicly increasing profile for the conductivity """
         return 40 * vect ** 3 / (self.thickness + 1) ** 4
@@ -374,290 +329,167 @@ class PML(Boundary):
 
         self.thickness = thickness
 
-        # set orientation dependent parameters: (different for x, y, z-PML)
-        # NOTE: these methods are implemented by the subclasses of PML.
-        self._set_locations()
-        self._set_shape()
-        self._set_sigmaE()
-        self._set_sigmaH()
+        region = self._section(-thickness, None) if self.high else self._section(None, thickness)
+        self.loc = region + (slice(None),)
+        self.locx, self.locy, self.locz = (region + (i,) for i in range(3))
+        self.shape = tuple(self.grid.E[self.loc].shape[:3])
 
-        # set the other parameters
-        Nx, Ny, Nz = self.shape  # is defined by _set_shape()
-        self.phi_E = bd.zeros((Nx, Ny, Nz, 3))
-        self.phi_H = bd.zeros((Nx, Ny, Nz, 3))
-        self.psi_Ex = bd.zeros((Nx, Ny, Nz, 3))
-        self.psi_Ey = bd.zeros((Nx, Ny, Nz, 3))
-        self.psi_Ez = bd.zeros((Nx, Ny, Nz, 3))
-        self.psi_Hx = bd.zeros((Nx, Ny, Nz, 3))
-        self.psi_Hy = bd.zeros((Nx, Ny, Nz, 3))
-        self.psi_Hz = bd.zeros((Nx, Ny, Nz, 3))
+        # Conductivity varies only along the normal. The last H plane has
+        # zero conductivity on both sides because of the Yee half-cell offset.
+        self._sigmaE = bd.zeros((thickness,))
+        self._sigmaH = bd.zeros((thickness,))
+        if self.high:
+            self._sigmaE[:] = self._sigma(bd.arange(0.5, thickness + 0.5, 1.0))
+            self._sigmaH[:-1] = self._sigma(bd.arange(1.0, thickness, 1.0))
+        else:
+            self._sigmaE[:] = self._sigma(bd.arange(thickness - 0.5, -0.5, -1.0))
+            self._sigmaH[:-1] = self._sigma(bd.arange(thickness - 1.0, 0, -1.0))
+        mirror = getattr(self.grid, "_symmetry", None)
+        if mirror and self.axis in mirror.pec:
+            # A PEC-terminated pair uses an unstretched E plane at each
+            # interior interface. The high face lacks a backward H neighbour
+            # there in the local stencil, so both interfaces use sigma_E = 0.
+            self._sigmaE[0 if self.high else -1] = 0
+        self._bE, self._cE = self._coefficients(self._sigmaE)
+        self._bH, self._cH = self._coefficients(self._sigmaH)
 
-        self.bE = bd.exp(-(self.sigmaE / self.k + self.a) * self.grid.courant_number)
-        self.cE = (
-            (self.bE - 1.0)
-            * self.sigmaE  # is defined by _set_sigmaE()
-            / (self.sigmaE * self.k + self.a * self.k ** 2)
-        )
+        # For a single face c is zero along both tangents. Only the two
+        # normal derivatives survive in curl. Store their signed contributions
+        # directly in cyclic order (u, v), independently for overlapping faces.
+        self._phi_E = bd.zeros((*self.shape, 2), dtype=self.grid.E.dtype)
+        self._phi_H = bd.zeros((*self.shape, 2), dtype=self.grid.H.dtype)
 
-        self.bH = bd.exp(-(self.sigmaH / self.k + self.a) * self.grid.courant_number)
-        self.cH = (
-            (self.bH - 1.0)
-            * self.sigmaH  # is defined by _set_sigmaH()
-            / (self.sigmaH * self.k + self.a * self.k ** 2)
-        )
+    def _coefficients(self, sigma):
+        decay = bd.exp(-(sigma / self.k + self.a) * self.grid.courant_number)
+        weight = (decay - 1.0) * sigma / (sigma * self.k + self.a * self.k ** 2)
+        return decay, weight
 
-    def update_E(self):
-        """ Update electric field of the grid
+    def _section(self, start, stop):
+        region = [slice(None)] * 3
+        region[self.axis] = slice(start, stop)
+        return tuple(region)
 
-        Note:
-            this method is called *after* the electric field is updated
-        """
-        ### TODO: 要应用非均匀网格，这里是不是也得改
-        ### original:        self.grid.E[self.loc] += (
-        #     self.grid.courant_number
-        #     * self.grid.inverse_permittivity[self.loc]
-        #     * self.phi_E
-        # )
-        self.grid.E[self.loc] += (
-            const.c * self.grid.time_step * self.grid.inverse_permittivity[self.loc]
-            * self.phi_E
-        )
+    @property
+    def _tangents(self):
+        return (self.axis + 1) % 3, (self.axis + 2) % 3
 
-    def update_H(self):
-        """ Update magnetic field of the grid
+    def _profile(self, values):
+        shape = [1, 1, 1]
+        shape[self.axis] = self.thickness
+        return values.reshape(tuple(shape))
 
-        Note:
-            this method is called *after* the magnetic field is updated
-        """
-        self.grid.H[self.loc] -= (
-            const.c * self.grid.time_step * self.grid.inverse_permittivity[self.loc]
-            * self.phi_H
-        )
+    def _update_phi(self, field, phi, decay, weight, electric):
+        field = field[self.loc]
+        upper = self._section(1, None)
+        lower = self._section(None, -1)
+        target = upper if electric else lower
+        spacing = (self.grid.grid_spacing_x, self.grid.grid_spacing_y,
+                   self.grid.grid_spacing_z)[self.axis]
+        u, v = self._tangents
+        phi *= self._profile(decay)[..., None]
+        coeff = self._profile(weight)[target]
+        phi[target + (0,)] -= (field[upper + (v,)] - field[lower + (v,)]) * coeff / spacing
+        phi[target + (1,)] += (field[upper + (u,)] - field[lower + (u,)]) * coeff / spacing
 
     def update_phi_E(self, dx=None, dy=None, dz=None):
-        """ Update convolution [phi_E]
-
-        Note:
-            this method is called *before* the electric field is updated
-        """
-        self.psi_Ex *= self.bE
-        self.psi_Ey *= self.bE
-        self.psi_Ez *= self.bE
-
-        c = self.cE
-        Hx = self.grid.H[self.locx]
-        Hy = self.grid.H[self.locy]
-        Hz = self.grid.H[self.locz]
-
-        # TODO：检查应用不同空间步长时方程是否应该这么写
-        # 暂时先让代码保持原来的样子
-        """
-        original:
-        self.psi_Ex[:, 1:, :, 1] += (Hz[:, 1:, :] - Hz[:, :-1, :]) * c[:, 1:, :, 1]
-        self.psi_Ex[:, :, 1:, 2] += (Hy[:, :, 1:] - Hy[:, :, :-1]) * c[:, :, 1:, 2]
-
-        self.psi_Ey[:, :, 1:, 2] += (Hx[:, :, 1:] - Hx[:, :, :-1]) * c[:, :, 1:, 2]
-        self.psi_Ey[1:, :, :, 0] += (Hz[1:, :, :] - Hz[:-1, :, :]) * c[1:, :, :, 0]
-
-        self.psi_Ez[1:, :, :, 0] += (Hy[1:, :, :] - Hy[:-1, :, :]) * c[1:, :, :, 0]
-        self.psi_Ez[:, 1:, :, 1] += (Hx[:, 1:, :] - Hx[:, :-1, :]) * c[:, 1:, :, 1]
-        """
-        dx = self.grid.grid_spacing_x
-        dy = self.grid.grid_spacing_y
-        dz = self.grid.grid_spacing_z
-        self.psi_Ex[:, 1:, :, 1] += (Hz[:, 1:, :] - Hz[:, :-1, :]) * c[:, 1:, :, 1] * 1 / dy
-        self.psi_Ex[:, :, 1:, 2] += (Hy[:, :, 1:] - Hy[:, :, :-1]) * c[:, :, 1:, 2] * 1 / dz
-
-        self.psi_Ey[:, :, 1:, 2] += (Hx[:, :, 1:] - Hx[:, :, :-1]) * c[:, :, 1:, 2] * 1 / dz
-        self.psi_Ey[1:, :, :, 0] += (Hz[1:, :, :] - Hz[:-1, :, :]) * c[1:, :, :, 0] * 1 / dx
-
-        self.psi_Ez[1:, :, :, 0] += (Hy[1:, :, :] - Hy[:-1, :, :]) * c[1:, :, :, 0] * 1 / dx
-        self.psi_Ez[:, 1:, :, 1] += (Hx[:, 1:, :] - Hx[:, :-1, :]) * c[:, 1:, :, 1] * 1 / dy
-
-        self.phi_E[..., 0] = self.psi_Ex[..., 1] - self.psi_Ex[..., 2]
-        self.phi_E[..., 1] = self.psi_Ey[..., 2] - self.psi_Ey[..., 0]
-        self.phi_E[..., 2] = self.psi_Ez[..., 0] - self.psi_Ez[..., 1]
+        self._update_phi(self.grid.H, self._phi_E, self._bE, self._cE, electric=True)
 
     def update_phi_H(self, dx=None, dy=None, dz=None):
-        """ Update convolution [phi_H]
+        self._update_phi(self.grid.E, self._phi_H, self._bH, self._cH, electric=False)
 
-        Note:
-            this method is called *before* the magnetic field is updated
-        """
-        self.psi_Hx *= self.bH
-        self.psi_Hy *= self.bH
-        self.psi_Hz *= self.bH
+    def _apply_phi(self, field, phi, scale):
+        # Preserve the original use of inverse permittivity for both fields.
+        material = self.grid.inverse_permittivity[self.loc]
+        local = field[self.loc]
+        for index, component in enumerate(self._tangents):
+            local[..., component] += scale * material[..., component] * phi[..., index]
 
-        c = self.cH
-        Ex = self.grid.E[self.locx]
-        Ey = self.grid.E[self.locy]
-        Ez = self.grid.E[self.locz]
-        # TODO：检查应用不同空间步长时方程是否应该这么写
-        # 暂时先让代码保持原来的样子
-        """
-        original:
-        self.psi_Hx[:, :-1, :, 1] += (Ez[:, 1:, :] - Ez[:, :-1, :]) * c[:, :-1, :, 1]
-        self.psi_Hx[:, :, :-1, 2] += (Ey[:, :, 1:] - Ey[:, :, :-1]) * c[:, :, :-1, 2]
+    def update_E(self):
+        self._apply_phi(self.grid.E, self._phi_E, const.c * self.grid.time_step)
 
-        self.psi_Hy[:, :, :-1, 2] += (Ex[:, :, 1:] - Ex[:, :, :-1]) * c[:, :, :-1, 2]
-        self.psi_Hy[:-1, :, :, 0] += (Ez[1:, :, :] - Ez[:-1, :, :]) * c[:-1, :, :, 0]
+    def update_H(self):
+        self._apply_phi(self.grid.H, self._phi_H, -const.c * self.grid.time_step)
 
-        self.psi_Hz[:-1, :, :, 0] += (Ey[1:, :, :] - Ey[:-1, :, :]) * c[:-1, :, :, 0]
-        self.psi_Hz[:, :-1, :, 1] += (Ex[:, 1:, :] - Ex[:, :-1, :]) * c[:, :-1, :, 1]
-        """
-        dx = self.grid.grid_spacing_x
-        dy = self.grid.grid_spacing_y
-        dz = self.grid.grid_spacing_z
-        self.psi_Hx[:, :-1, :, 1] += (Ez[:, 1:, :] - Ez[:, :-1, :]) * c[:, :-1, :, 1] * 1 / dy
-        self.psi_Hx[:, :, :-1, 2] += (Ey[:, :, 1:] - Ey[:, :, :-1]) * c[:, :, :-1, 2] * 1 / dz
+    def promote_dtypes_to_complex(self):
+        self._phi_E = bd.astype(self._phi_E, bd.complex)
+        self._phi_H = bd.astype(self._phi_H, bd.complex)
 
-        self.psi_Hy[:, :, :-1, 2] += (Ex[:, :, 1:] - Ex[:, :, :-1]) * c[:, :, :-1, 2] * 1 / dz
-        self.psi_Hy[:-1, :, :, 0] += (Ez[1:, :, :] - Ez[:-1, :, :]) * c[:-1, :, :, 0] * 1 / dx
+    def __getattr__(self, name):
+        """Reconstruct legacy diagnostic arrays only when explicitly read."""
+        if name in ("sigmaE", "sigmaH", "bE", "bH", "cE", "cH"):
+            values = getattr(self, "_" + name)
+            profile = self._profile(values)
+            data = bd.zeros((*profile.shape, 3), dtype=values.dtype)
+            if name.startswith("b"):
+                data[...] = bd.exp(-self.a * self.grid.courant_number * bd.ones((1,)))
+            data[..., self.axis] = profile
+            return bd.broadcast_to(data, (*self.shape, 3))
+        if name in ("phi_E", "phi_H"):
+            phi = getattr(self, "_" + name)
+            data = bd.zeros((*self.shape, 3), dtype=phi.dtype)
+            for index, component in enumerate(self._tangents):
+                data[..., component] = phi[..., index]
+            return data
+        if name in ("psi_Ex", "psi_Ey", "psi_Ez", "psi_Hx", "psi_Hy", "psi_Hz"):
+            phi = getattr(self, "_phi_" + name[4])
+            component = "xyz".index(name[5])
+            data = bd.zeros((*self.shape, 3), dtype=phi.dtype)
+            u, v = self._tangents
+            if component == u:
+                data[..., self.axis] = -phi[..., 0]
+            elif component == v:
+                data[..., self.axis] = phi[..., 1]
+            return data
+        raise AttributeError(name)
 
-        self.psi_Hz[:-1, :, :, 0] += (Ey[1:, :, :] - Ey[:-1, :, :]) * c[:-1, :, :, 0] * 1 / dx
-        self.psi_Hz[:, :-1, :, 1] += (Ex[:, 1:, :] - Ex[:, :-1, :]) * c[:, :-1, :, 1] * 1 / dy
+    def __setstate__(self, state):
+        """Convert saved dense PML states without resetting their history."""
+        if "phi_E" in state:
+            import numpy as np
 
-        self.phi_H[..., 0] = self.psi_Hx[..., 1] - self.psi_Hx[..., 2]
-        self.phi_H[..., 1] = self.psi_Hy[..., 2] - self.psi_Hy[..., 0]
-        self.phi_H[..., 2] = self.psi_Hz[..., 0] - self.psi_Hz[..., 1]
+            normal = [0, 0, 0]
+            normal[self.axis] = slice(None)
+            for name in ("sigmaE", "sigmaH", "bE", "bH", "cE", "cH"):
+                values = state.pop(name)[tuple(normal) + (self.axis,)]
+                state["_" + name] = values.clone() if hasattr(values, "clone") else values.copy()
+            u, v = self._tangents
+            for field in ("E", "H"):
+                phi = state.pop("phi_" + field)
+                stack = np.stack if isinstance(phi, np.ndarray) else bd.stack
+                state["_phi_" + field] = stack((phi[..., u], phi[..., v]), -1)
+                for component in "xyz":
+                    state.pop("psi_" + field + component)
+        self.__dict__.update(state)
 
 
 class _PMLXlow(PML):
-    """ A perfectly matched layer to place where X is low. """
-
-    def _set_locations(self):
-        self.loc = (slice(None, self.thickness), slice(None), slice(None), slice(None))
-        self.locx = (slice(None, self.thickness), slice(None), slice(None), 0)
-        self.locy = (slice(None, self.thickness), slice(None), slice(None), 1)
-        self.locz = (slice(None, self.thickness), slice(None), slice(None), 2)
-
-    def _set_shape(self):
-        self.shape = (self.thickness, self.grid.Ny, self.grid.Nz)
-
-    def _set_sigmaE(self):
-        sigma = self._sigma(bd.arange(self.thickness - 0.5, -0.5, -1.0))
-        self.sigmaE = bd.zeros((self.thickness, self.grid.Ny, self.grid.Nz, 3))
-        self.sigmaE[:, :, :, 0] = sigma[:, None, None]
-
-    def _set_sigmaH(self):
-        sigma = self._sigma(bd.arange(self.thickness - 1.0, 0, -1.0))
-        self.sigmaH = bd.zeros((self.thickness, self.grid.Ny, self.grid.Nz, 3))
-        self.sigmaH[:-1, :, :, 0] = sigma[:, None, None]
+    axis = 0
+    high = False
 
 
 class _PMLXhigh(PML):
-    """ A perfectly matched layer to place where X is high. """
-
-    def _set_locations(self):
-        self.loc = (slice(-self.thickness, None), slice(None), slice(None), slice(None))
-        self.locx = (slice(-self.thickness, None), slice(None), slice(None), 0)
-        self.locy = (slice(-self.thickness, None), slice(None), slice(None), 1)
-        self.locz = (slice(-self.thickness, None), slice(None), slice(None), 2)
-
-    def _set_shape(self):
-        self.shape = (self.thickness, self.grid.Ny, self.grid.Nz)
-
-    def _set_sigmaE(self):
-        sigma = self._sigma(bd.arange(0.5, self.thickness + 0.5, 1.0))
-        self.sigmaE = bd.zeros((self.thickness, self.grid.Ny, self.grid.Nz, 3))
-        self.sigmaE[:, :, :, 0] = sigma[:, None, None]
-
-    def _set_sigmaH(self):
-        sigma = self._sigma(bd.arange(1.0, self.thickness, 1.0))
-        self.sigmaH = bd.zeros((self.thickness, self.grid.Ny, self.grid.Nz, 3))
-        self.sigmaH[:-1, :, :, 0] = sigma[:, None, None]
+    axis = 0
+    high = True
 
 
 class _PMLYlow(PML):
-    """ A perfectly matched layer to place where Y is low. """
-
-    def _set_locations(self):
-        self.loc = (slice(None), slice(None, self.thickness), slice(None))
-        self.locx = (slice(None), slice(None, self.thickness), slice(None), 0)
-        self.locy = (slice(None), slice(None, self.thickness), slice(None), 1)
-        self.locz = (slice(None), slice(None, self.thickness), slice(None), 2)
-
-    def _set_shape(self):
-        self.shape = (self.grid.Nx, self.thickness, self.grid.Nz)
-
-    def _set_sigmaE(self):
-        sigma = self._sigma(bd.arange(self.thickness - 0.5, -0.5, -1.0))
-        self.sigmaE = bd.zeros((self.grid.Nx, self.thickness, self.grid.Nz, 3))
-        self.sigmaE[:, :, :, 1] = sigma[None, :, None]
-
-    def _set_sigmaH(self):
-        sigma = self._sigma(bd.arange(self.thickness - 1.0, 0, -1.0))
-        self.sigmaH = bd.zeros((self.grid.Nx, self.thickness, self.grid.Nz, 3))
-        self.sigmaH[:, :-1, :, 1] = sigma[None, :, None]
+    axis = 1
+    high = False
 
 
 class _PMLYhigh(PML):
-    """ A perfectly matched layer to place where Y is high. """
-
-    def _set_locations(self):
-        self.loc = (slice(None), slice(-self.thickness, None), slice(None), slice(None))
-        self.locx = (slice(None), slice(-self.thickness, None), slice(None), 0)
-        self.locy = (slice(None), slice(-self.thickness, None), slice(None), 1)
-        self.locz = (slice(None), slice(-self.thickness, None), slice(None), 2)
-
-    def _set_shape(self):
-        self.shape = (self.grid.Nx, self.thickness, self.grid.Nz)
-
-    def _set_sigmaE(self):
-        sigma = self._sigma(bd.arange(0.5, self.thickness + 0.5, 1.0))
-        self.sigmaE = bd.zeros((self.grid.Nx, self.thickness, self.grid.Nz, 3))
-        self.sigmaE[:, :, :, 1] = sigma[None, :, None]
-
-    def _set_sigmaH(self):
-        sigma = self._sigma(bd.arange(1.0, self.thickness, 1.0))
-        self.sigmaH = bd.zeros((self.grid.Nx, self.thickness, self.grid.Nz, 3))
-        self.sigmaH[:, :-1, :, 1] = sigma[None, :, None]
+    axis = 1
+    high = True
 
 
 class _PMLZlow(PML):
-    """ A perfectly matched layer to place where Z is low. """
-
-    def _set_locations(self):
-        self.loc = (slice(None), slice(None), slice(None, self.thickness), slice(None))
-        self.locx = (slice(None), slice(None), slice(None, self.thickness), 0)
-        self.locy = (slice(None), slice(None), slice(None, self.thickness), 1)
-        self.locz = (slice(None), slice(None), slice(None, self.thickness), 2)
-
-    def _set_shape(self):
-        self.shape = (self.grid.Nx, self.grid.Ny, self.thickness)
-
-    def _set_sigmaE(self):
-        sigma = self._sigma(bd.arange(self.thickness - 0.5, -0.5, -1.0))
-        self.sigmaE = bd.zeros((self.grid.Nx, self.grid.Ny, self.thickness, 3))
-        self.sigmaE[:, :, :, 2] = sigma[None, None, :]
-
-    def _set_sigmaH(self):
-        sigma = self._sigma(bd.arange(self.thickness - 1.0, 0, -1.0))
-        self.sigmaH = bd.zeros((self.grid.Nx, self.grid.Ny, self.thickness, 3))
-        self.sigmaH[:, :, :-1, 2] = sigma[None, None, :]
+    axis = 2
+    high = False
 
 
 class _PMLZhigh(PML):
-    """ A perfectly matched layer to place where Z is high. """
-
-    def _set_locations(self):
-        self.loc = (slice(None), slice(None), slice(-self.thickness, None), slice(None))
-        self.locx = (slice(None), slice(None), slice(-self.thickness, None), 0)
-        self.locy = (slice(None), slice(None), slice(-self.thickness, None), 1)
-        self.locz = (slice(None), slice(None), slice(-self.thickness, None), 2)
-
-    def _set_shape(self):
-        self.shape = (self.grid.Nx, self.grid.Ny, self.thickness)
-
-    def _set_sigmaE(self):
-        sigma = self._sigma(bd.arange(0.5, self.thickness + 0.5, 1.0))
-        self.sigmaE = bd.zeros((self.grid.Nx, self.grid.Ny, self.thickness, 3))
-        self.sigmaE[:, :, :, 2] = sigma[None, None, :]
-
-    def _set_sigmaH(self):
-        sigma = self._sigma(bd.arange(1.0, self.thickness, 1.0))
-        self.sigmaH = bd.zeros((self.grid.Nx, self.grid.Ny, self.thickness, 3))
-        self.sigmaH[:, :, :-1, 2] = sigma[None, None, :]
+    axis = 2
+    high = True
 
 
 def DomainBorderPML(grid, border_cells=5):

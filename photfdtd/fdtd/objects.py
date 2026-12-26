@@ -10,6 +10,8 @@ Available Objects:
 """
 
 ## Imports
+import numpy as np
+from . import _materials
 
 # typing
 from .typing_ import Tensorlike, ListOrSlice
@@ -38,6 +40,18 @@ class Object:
         self.permittivity = bd.array(permittivity)
         self.background_index = background_index
         self.priority = priority_matrix
+
+    def __getattr__(self, name):
+        """Materialize writable component data only on explicit access."""
+        if name == "inverse_permittivity" and "_compact_inverse" in self.__dict__:
+            shape = (self.Nx, self.Ny, self.Nz, 3)
+            if isinstance(self._compact_inverse, (np.ndarray, np.generic)):
+                self.inverse_permittivity = np.broadcast_to(self._compact_inverse, shape).copy()
+            else:
+                self.inverse_permittivity = self._compact_inverse.expand(shape).clone()
+            del self._compact_inverse
+            return self.inverse_permittivity
+        raise AttributeError(name)
 
     def _register_grid(
             self, grid: Grid, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
@@ -76,42 +90,33 @@ class Object:
         # set the permittivity of the object
         if bd.is_array(self.permittivity) and len(self.permittivity.shape) == 3:
             self.permittivity = self.permittivity[:, :, :, None]
-        self.inverse_permittivity = (
-                bd.ones((self.Nx, self.Ny, self.Nz, 3), dtype=self.permittivity.dtype) / self.permittivity
-        )
-
-        # set the permittivity values of the object at its border to be equal
-        # to the grid permittivity. This way, the object is made symmetric.
-        ### It seems useless so I annotated it - Tao Jia. 2024/4/11
-        # if self.Nx > 1:
-        #     self.inverse_permittivity[-1, :, :, 0] = self.grid.inverse_permittivity[
-        #         -1, self.y, self.z, 0
-        #     ]
-        # if self.Ny > 1:
-        #     self.inverse_permittivity[:, -1, :, 1] = self.grid.inverse_permittivity[
-        #         self.x, -1, self.z, 1
-        #     ]
-        # if self.Nz > 1:
-        #     self.inverse_permittivity[:, :, -1, 2] = self.grid.inverse_permittivity[
-        #         self.x, self.y, -1, 2
-        #     ]
-
-        # Edited in 2023/12/25. Now the inverse permittivity of objects is added into the grid.
-        # mask = self.grid.inverse_permittivity[self.x, self.y, self.z]
-        #
-        # inverse_permittivity = 1.0 / (self.background_index ** 2)
-        # mask[mask == inverse_permittivity] = self.inverse_permittivity[mask == inverse_permittivity]
-        # self.grid.inverse_permittivity[self.x, self.y, self.z] = mask
-
-        # Compare the object's priority matrix with the grid's, if the object's priority is higher, the permittivity of
-        # the grid will be overridden.
-        # It should be noticed that the "grid.priority" is not same with the "priority", which could be confused,
-        # self.priority indicates the object's priority matrix, while self.grid.priority indicating the grid's priority matrix
-        self.grid.inverse_permittivity[self.x, self.y, self.z][
-            self.priority > self.grid.priority[self.x, self.y, self.z]] = \
-            self.inverse_permittivity[self.priority > self.grid.priority[self.x, self.y, self.z]]
-        # Update the "grid.priority" matrix.
-        self.grid.priority[self.x, self.y, self.z] = self.priority > self.grid.priority[self.x, self.y, self.z]
+        region = self.x, self.y, self.z
+        priority = 1 if self.priority is None else self.priority
+        selected = priority > grid.priority[region]
+        if type(self) is Object and grid._material_ids is not None and getattr(grid.E, "is_cuda", False):
+            import torch
+            inverse = torch.ones_like(self.permittivity) / self.permittivity
+            if _materials.assign(grid, region, selected, inverse):
+                self._compact_inverse = inverse
+                self.__dict__.pop("inverse_permittivity", None)
+                grid.priority[region] = selected
+                return
+        material = grid.inverse_permittivity[region]
+        if type(self) is Object and isinstance(material, np.ndarray):
+            # Retain the original input shape (scalar, isotropic or anisotropic).
+            # The grid holds the full writable array used by both FDTD and FDE.
+            one = np.ones((), dtype=self.permittivity.dtype)
+            self._compact_inverse = np.divide(one, self.permittivity)
+            self.__dict__.pop("inverse_permittivity", None)
+            np.copyto(material, self._compact_inverse, where=selected[..., None], casting="unsafe")
+        else:
+            self.inverse_permittivity = (
+                bd.ones((self.Nx, self.Ny, self.Nz, 3), dtype=self.permittivity.dtype)
+                / self.permittivity
+            )
+            material[selected] = self.inverse_permittivity[selected]
+        # Preserve the existing overlap rule, which stores the winning mask.
+        grid.priority[region] = selected
 
     def _handle_slice(self, s: ListOrSlice, max_index: int = None) -> slice:
         if isinstance(s, list):

@@ -241,20 +241,29 @@ class LineSource:
 
         self.period = grid._handle_time(self.period)
 
-        L = len(self.x)
-        vect = bd.array(
-            (bd.array(self.x) - self.x[L // 2]) ** 2
-            + (bd.array(self.y) - self.y[L // 2]) ** 2
-            + (bd.array(self.z) - self.z[L // 2]) ** 2,
-            bd.float,
-        )  # vect：这是一个包含了各个点到中心点的距离平方的三维数组。它通过计算每个点到中心点的距离平方的和来创建。
-        self.profile = bd.ones(tuple(vect.shape))
         if self.waveform == "gaussian":
-            # floris的源代码是这么写的，这其实不是一个标准的高斯分布，因为它计算了距离的二次平方。一个标准的高斯分布应该是：
-            # self.profile = bd.exp(-vect / (2 * (0.5 * vect.max()) ** 2))
-            self.profile = bd.exp(-(vect ** 2) / (2 * (0.5 * vect.max()) ** 2))  # 这是一个高斯分布
-        self.profile /= self.profile.max()  # 在计算高斯分布之后，代码将其归一化，确保分布的最大值为1。
+            center = len(self.x) // 2
+            distance_sq = (
+                (bd.array(self.x) - self.x[center]) ** 2
+                + (bd.array(self.y) - self.y[center]) ** 2
+                + (bd.array(self.z) - self.z[center]) ** 2
+            )
+            # Preserve the original fourth-power spatial profile.
+            self.profile = bd.exp(-(distance_sq ** 2) / (2 * (0.5 * distance_sq.max()) ** 2))
+            self.profile /= self.profile.max()
+        else:
+            self.profile = bd.ones((len(self.x),))
         self.profile *= self.sim_amplitude
+
+    def _prepare_indices(self, coordinates):
+        """Cache device indices and identify points that need ordered addition."""
+        self._coordinates = coordinates
+        nx, ny, nz = self.grid.shape
+        unique = {(x % nx, y % ny, z % nz) for x, y, z in zip(*coordinates)}
+        if len(unique) == len(self.x):
+            self._indices = tuple(bd.array(axis, dtype=bd.int) for axis in coordinates)
+        else:
+            self._indices = None
 
     def _handle_slices(
             self, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
@@ -319,9 +328,10 @@ class LineSource:
         m = max(abs(x1 - x0), abs(y1 - y0), abs(z1 - z0))
         if m < 2:
             raise ValueError("a LineSource should consist of at least two gridpoints")
-        x = [v.item() for v in bd.array(bd.linspace(x0, x1, m, endpoint=False), bd.int)]
-        y = [v.item() for v in bd.array(bd.linspace(y0, y1, m, endpoint=False), bd.int)]
-        z = [v.item() for v in bd.array(bd.linspace(z0, z1, m, endpoint=False), bd.int)]
+        # Transfer each coordinate vector once instead of synchronizing per point.
+        x = bd.array(bd.linspace(x0, x1, m, endpoint=False), bd.int).tolist()
+        y = bd.array(bd.linspace(y0, y1, m, endpoint=False), bd.int).tolist()
+        z = bd.array(bd.linspace(z0, z1, m, endpoint=False), bd.int).tolist()
 
         return x, y, z
 
@@ -352,15 +362,16 @@ class LineSource:
         else:
             vect = self.profile * sin(2 * pi * q / self.period + self.phase_shift)
             # 要绘制光源图像只需绘制vect
-        # do not use list indexing here, as this is much slower especially for torch backend
-        # DISABLED: self.grid.E[self.x, self.y, self.z, 2] = vect
         self._Epol = 'xyz'.index(self.polarization)
-        for x, y, z, value in zip(self.x, self.y, self.z, vect):
-            # str.index(a)方法给出str中a的所在位置
-            # self.grid.E[x, y, z, 0] += 3.7494e-33 * value
-            self.grid.E[x, y, z, self._Epol] += value
-            # self.grid.source_profile[self._Epol] += value
-            # self.grid.E[x, y, z, 2] += value
+        coordinates = tuple(self.x), tuple(self.y), tuple(self.z)
+        if getattr(self, "_coordinates", None) != coordinates:
+            self._prepare_indices(coordinates)
+        if self._indices is not None:
+            self.grid.E[self._indices + (self._Epol,)] += vect
+        else:
+            # Advanced indexing would discard earlier values at repeated points.
+            for x, y, z, value in zip(self.x, self.y, self.z, vect):
+                self.grid.E[x, y, z, self._Epol] += value
 
     def update_H(self):
         """Add the source to the magnetic field"""

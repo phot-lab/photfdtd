@@ -37,7 +37,9 @@ class Grid:
             courant_number=None,
             foldername=" ",
             folder=None,
-            set_PML: bool = True
+            set_PML: bool = True,
+            symmetry=None,
+            pec_axes=(),
     ) -> None:
         """
         Args:
@@ -55,6 +57,9 @@ class Grid:
             foldername: 保存结果的文件夹名称
             folder: 保存结果的文件夹路径, None为当前目录下的foldername
             set_PML: 是否设置PML边界条件, 默认True
+            symmetry: map axes to +1 (even tangential E) or -1 (odd).
+                Store the low half and terminate the outer wall with PEC.
+            pec_axes: terminate both outer walls with PEC on full reference axes.
         Note:
             The units of E and H field in this package have been scaled:
             E(r, t) = √ϵ0 x E_real(r, t)
@@ -82,6 +87,14 @@ class Grid:
             self.folder = os.path.join(current_dir, foldername)
         os.makedirs(self.folder, exist_ok=True)
 
+        mirror = None
+        if symmetry or pec_axes:
+            from .fdtd._symmetry import MirrorDomain
+
+            if subregions is not None:
+                raise ValueError("Symmetry requires uniform spacing along each axis")
+            mirror = MirrorDomain((grid_xlength, grid_ylength, grid_zlength), symmetry, pec_axes)
+            grid_xlength, grid_ylength, grid_zlength = mirror.shape
         self.x_coordinates = bd.full(grid_xlength, grid_spacing_x)
         self.y_coordinates = bd.full(grid_ylength, grid_spacing_y)
         self.z_coordinates = bd.full(grid_zlength, grid_spacing_z)
@@ -107,10 +120,44 @@ class Grid:
         self._grid_zlength = grid_zlength
         # self._total_time = total_time
         self._grid = grid
+        if mirror:
+            self._grid._symmetry = mirror
 
         self.background_index = bd.sqrt(bd.array(permittivity) * bd.array(permeability))
 
         self.flag_PML_not_set = True if set_PML else False
+
+    @property
+    def full_shape(self):
+        """Grid dimensions before symmetry reduction."""
+        mirror = getattr(self._grid, "_symmetry", None)
+        return mirror.full_shape if mirror else self._grid.shape
+
+    @property
+    def stored_shape(self):
+        """Allocated dimensions including the staggered mirror plane."""
+        return self._grid.shape
+
+    def full_field(self, field="E"):
+        """Return a snapshot in full-domain coordinates and simulation units."""
+        if field not in ("E", "H"):
+            raise ValueError("field must be E or H")
+        data = getattr(self._grid, field)
+        mirror = getattr(self._grid, "_symmetry", None)
+        if mirror and mirror.signs:
+            return mirror.full_field(data, field == "E")
+        return data.clone() if hasattr(data, "clone") else data.copy()
+
+    def sample_field(self, x, y, z, field="E"):
+        """Sample one full-domain cell without expanding the volume."""
+        if field not in ("E", "H"):
+            raise ValueError("field must be E or H")
+        data = getattr(self._grid, field)
+        mirror = getattr(self._grid, "_symmetry", None)
+        if mirror and mirror.signs:
+            plan = mirror.sampling_plan(([x], [y], [z]), field == "E", block=False)
+            return mirror.gather(data, plan)[0]
+        return data[x, y, z]
 
     def _handle_unit(self, lengths, grid_spacing=None) -> list:
         """处理单位，将SI单位转换为网格间距单位
@@ -146,15 +193,15 @@ class Grid:
     def _calculate_time(self) -> int:
         """calculate total time for FDTD simulation
         return: total time in timesteps"""
-        n = bd.sqrt(1 / self._grid.inverse_permittivity.min())
+        n = bd.sqrt(1 / self._grid.minimum_inverse_permittivity())
         # 默认传播方向为z default propagating direction: z
-        L = max(self._grid_xlength, self._grid_ylength, self._grid_zlength) * self._grid.grid_spacing_z
+        L = max(self.full_shape) * self._grid.grid_spacing_z
         time = int(L * 1.5 * n / constants.c / self._grid.time_step)  # Multiply 1.5 to make sure stabilization
         return time
 
     def _check_parameters(self,
                           x_start=None, x_end=None, y_start=None, y_end=None, z_start=None, z_end=None,
-                          object_to_check=None) -> None:
+                          object_to_check=None, domain_shape=None):
         """检查参数是否在网格范围内
         Check if the parameters are within the grid range.
         """
@@ -165,7 +212,7 @@ class Grid:
             z_start, z_end = obj.z, obj.zlength + obj.z
 
         # 缓存网格长度
-        grid_x, grid_y, grid_z = self._grid_xlength, self._grid_ylength, self._grid_zlength
+        grid_x, grid_y, grid_z = domain_shape or self.stored_shape
 
         def clamp(v, upper):
             if v is None:
@@ -315,15 +362,23 @@ class Grid:
                                         grid_spacing=self._grid.grid_spacing_y)[0]
         pml_width_z = self._handle_unit([pml_width_z],
                                         grid_spacing=self._grid.grid_spacing_z)[0]
-        if self._grid_xlength != 1 and pml_width_x is not None and pml_width_x > 0:
-            self._grid[0:pml_width_x, :, :] = fdtd.PML(name="pml_xlow")
-            self._grid[-pml_width_x:, :, :] = fdtd.PML(name="pml_xhigh")
-        if self._grid_ylength != 1 and pml_width_y is not None and pml_width_y > 0:
-            self._grid[:, 0:pml_width_y, :] = fdtd.PML(name="pml_ylow")
-            self._grid[:, -pml_width_y:, :] = fdtd.PML(name="pml_yhigh")
-        if self._grid_zlength != 1 and pml_width_z is not None and pml_width_z > 0:
-            self._grid[:, :, 0:pml_width_z] = fdtd.PML(name="pml_zlow")
-            self._grid[:, :, -pml_width_z:] = fdtd.PML(name="pml_zhigh")
+        mirror = getattr(self._grid, "_symmetry", None)
+        widths = (pml_width_x, pml_width_y, pml_width_z)
+        if mirror:
+            for axis in mirror.signs:
+                if (widths[axis] or 0) > mirror.full_shape[axis] // 2:
+                    raise ValueError("Outer PML cannot extend across the mirror plane")
+        for axis, width in enumerate(widths):
+            if self._grid.shape[axis] == 1 or width is None or width <= 0:
+                continue
+            name = "xyz"[axis]
+            region = [slice(None)] * 3
+            region[axis] = slice(0, width)
+            self._grid[tuple(region)] = fdtd.PML(name=f"pml_{name}low")
+            if mirror and axis in mirror.signs:
+                continue
+            region[axis] = slice(-width, None)
+            self._grid[tuple(region)] = fdtd.PML(name=f"pml_{name}high")
         self.flag_PML_not_set = False
 
     def set_source(
@@ -474,19 +529,19 @@ class Grid:
             # 创建一个面光源
 
             if axis == "x":
-                self._check_parameters(x, x, y, y + ylength, z, z + zlength, name=name)
+                self._check_parameters(x, x, y, y + ylength, z, z + zlength)
                 self._grid[x: x, y: y + ylength, z: z + zlength] = \
                     fdtd.PlaneSource(period=period, amplitude=amplitude, phase_shift=phase_shift, name=name,
                                      waveform=waveform, polarization=polarization, pulse_type=pulse_type,
                                      pulse_length=pulse_length, offset=offset, axis=axis)
             elif axis == "y":
-                self._check_parameters(x, x + xlength, y, y, z, z + zlength, name=name)
+                self._check_parameters(x, x + xlength, y, y, z, z + zlength)
                 self._grid[x: x + xlength, y: y, z: z + zlength] = \
                     fdtd.PlaneSource(period=period, amplitude=amplitude, phase_shift=phase_shift, name=name,
                                      waveform=waveform, polarization=polarization, pulse_type=pulse_type,
                                      pulse_length=pulse_length, offset=offset, axis=axis)
             elif axis == "z":
-                self._check_parameters(x, x + xlength, y, y + ylength, z, z, name=name)
+                self._check_parameters(x, x + xlength, y, y + ylength, z, z)
                 self._grid[x: x + xlength, y: y + ylength, z: z] = \
                     fdtd.PlaneSource(period=period, amplitude=amplitude, phase_shift=phase_shift, name=name,
                                      waveform=waveform, polarization=polarization, pulse_type=pulse_type,
@@ -717,11 +772,11 @@ class Grid:
 
         if x == None:
             # 如果没设置x，自动选仿真区域中心If x not set, choose the center of grid
-            x = int(self._grid_xlength / 2)
+            x = int(self.full_shape[0] / 2)
         if y == None:
-            y = int(self._grid_ylength / 2)
+            y = int(self.full_shape[1] / 2)
         if z == None:
-            z = int(self._grid_zlength / 2)
+            z = int(self.full_shape[2] / 2)
 
         xlength, x, x_start, x_end = \
             self._handle_unit([xlength, x, x_start, x_end],
@@ -735,27 +790,29 @@ class Grid:
         # 设置监视器
         if detector_type == 'linedetector':
 
-            if not x_start:
+            if x_start is None:
                 x = x - xlength // 2
                 x_start = x
                 x_end = x + xlength
-            if not y_start:
+            if y_start is None:
                 y = y - ylength // 2
                 y_start = y
                 y_end = y + ylength
-            if not z_start:
+            if z_start is None:
                 z = z - zlength // 2
                 z_start = z
                 z_end = z + zlength
 
-            x_start, x_end, y_start, y_end, z_start, z_end = self._check_parameters(x_start, x_end, y_start, y_end, z_start, z_end)
+            x_start, x_end, y_start, y_end, z_start, z_end = self._check_parameters(
+                x_start, x_end, y_start, y_end, z_start, z_end, domain_shape=self.full_shape
+            )
             self._grid[x_start: x_end, y_start: y_end, z_start: z_end] = fdtd.LineDetector(name=name)
 
         elif detector_type == 'blockdetector':
 
             if not axis:
                 # Tell which dimension to draw automatically
-                dims_with_size_one = [i for i, size in enumerate(self._grid.inverse_permittivity.shape) if size == 1]
+                dims_with_size_one = [i for i, size in enumerate(self._grid.shape) if size == 1]
                 if not dims_with_size_one:
                     raise ValueError("Parameter 'axis' shouldn't be None for blockdetector in 3D simulation")
                 axis = conversions.number_to_letter(dims_with_size_one[0])
@@ -764,17 +821,17 @@ class Grid:
             y -= int(ylength / 2)
             z -= int(zlength / 2)
             if axis == "x":
-                self._check_parameters(x, x, y, y + ylength, z, z + zlength, name=name)
+                self._check_parameters(x, x, y, y + ylength, z, z + zlength)
                 self._grid[x: x,
                 y: y + ylength,
                 z: z + zlength] = fdtd.BlockDetector(name=name, axis=axis)
             elif axis == "y":
-                self._check_parameters(x, x + xlength, y, y, z, z + zlength, name=name)
+                self._check_parameters(x, x + xlength, y, y, z, z + zlength)
                 self._grid[x: x + xlength,
                 y: y,
                 z: z + zlength] = fdtd.BlockDetector(name=name, axis=axis)
             elif axis == "z":
-                self._check_parameters(x, x + xlength, y, y + ylength, z, z, name=name)
+                self._check_parameters(x, x + xlength, y, y + ylength, z, z)
                 self._grid[x: x + xlength,
                 y: y + ylength,
                 z: z] = fdtd.BlockDetector(name=name, axis=axis)
@@ -1231,86 +1288,6 @@ class Grid:
         plt.savefig(fname='%s//wl-%s.png' % (self.folder, "T"))
         plt.show()
 
-    def _convert_tensors_to_numpy(self, obj, visited=None):
-        """递归地将对象中的所有tensor转换为numpy数组，包括私有属性，避免循环引用
-        Recursively convert all tensors in the object to numpy arrays,
-        including private attributes, avoiding circular references.
-        Args:
-
-            """
-        import torch
-
-        # 初始化访问记录
-        if visited is None:
-            visited = set()
-
-        # 检查对象ID，避免循环引用
-        obj_id = id(obj)
-        if obj_id in visited:
-            return obj
-
-        # 早期退出：如果是基本类型或np数组，直接返回
-        if isinstance(obj, (str, int, float, bool, type(None), np.ndarray)):
-            return obj
-
-        # 检查是否是torch张量
-        elif torch.is_tensor(obj):
-            if obj.device.type == 'cuda':
-                return obj.cpu().detach().numpy()
-            else:
-                return obj.detach().numpy()
-        elif isinstance(obj, dict):
-            # 只处理包含 tensor 的字典
-            has_tensor = any(torch.is_tensor(v) or hasattr(v, '__dict__') for v in obj.values())
-            if not has_tensor:
-                return obj
-
-            visited.add(obj_id)
-            try:
-                result = {key: self._convert_tensors_to_numpy(value, visited) for key, value in obj.items()}
-                return result
-            finally:
-                visited.remove(obj_id)
-        elif isinstance(obj, (list, tuple)):
-            # 只处理包含 tensor 的列表/元组
-            has_tensor = any(torch.is_tensor(item) or hasattr(item, '__dict__') for item in obj)
-            if not has_tensor:
-                return obj
-
-            visited.add(obj_id)
-            try:
-                converted = [self._convert_tensors_to_numpy(item, visited) for item in obj]
-                return type(obj)(converted)
-            finally:
-                visited.remove(obj_id)
-        elif hasattr(obj, '__dict__'):
-            visited.add(obj_id)
-            try:
-                # 只处理包含数据的属性
-                for attr_name in list(obj.__dict__.keys()):
-                    try:
-                        attr_value = getattr(obj, attr_name)
-                        # 跳过方法、类型和模块
-                        if (not callable(attr_value) and
-                                not isinstance(attr_value, (type, type(torch))) and
-                                not attr_name.startswith('__')):
-
-                            # 只有当属性值可能包含 tensor 时才递归处理
-                            if (torch.is_tensor(attr_value) or
-                                    isinstance(attr_value, (dict, list, tuple)) or
-                                    hasattr(attr_value, '__dict__')):
-                                converted_value = self._convert_tensors_to_numpy(attr_value, visited)
-                                setattr(obj, attr_name, converted_value)
-
-                    except (AttributeError, TypeError, RuntimeError, ValueError):
-                        continue
-
-                return obj
-            finally:
-                visited.remove(obj_id)
-        else:
-            return obj
-
     def save_simulation_old(self):
         """
         保存整个 Grid 的到npz.文件
@@ -1325,102 +1302,14 @@ class Grid:
         np.savez(os.path.join(self.folder, "saved_grid"), serialized_instance=saved_grid)
 
     def save_simulation(self):
-        """使用 HDF5 格式保存grid，支持大型数据和压缩
-        Use HDF5 format to save the grid, supporting large data and compression.
-        保存时，tensor会被转为ndarray
-        Tensors will be converted to ndarrays when saving.
+        """Write a version 2 HDF5 checkpoint without copying the live grid.
+
+        Use Grid.read_simulation from this version or newer to load it.
+        Errors propagate while preserving any previous complete checkpoint.
         """
-        import copy
-        import gc
-        from photfdtd.fdtd.backend import NumpyBackend
+        from ._simulation_io import save_grid
 
-        try:
-            with h5py.File(os.path.join(self.folder, "saved_grid.h5"), 'w') as f:
-                # 1. 首先保存大型数组数据
-                if hasattr(self._grid, 'E') and self._grid.E is not None:
-                    E_data = self._grid.E
-                    if bd.__class__ != NumpyBackend and hasattr(E_data, 'cpu'):
-                        E_data = E_data.cpu().detach().numpy()
-                    f.create_dataset('E', data=E_data, compression='gzip')
-
-                if hasattr(self._grid, 'H') and self._grid.H is not None:
-                    H_data = self._grid.H
-                    if bd.__class__ != NumpyBackend and hasattr(H_data, 'cpu'):
-                        H_data = H_data.cpu().detach().numpy()
-                    f.create_dataset('H', data=H_data, compression='gzip')
-
-                if hasattr(self._grid, 'inverse_permittivity') and self._grid.inverse_permittivity is not None:
-                    inv_perm_data = self._grid.inverse_permittivity
-                    if bd.__class__ != NumpyBackend and hasattr(inv_perm_data, 'cpu'):
-                        inv_perm_data = inv_perm_data.cpu().detach().numpy()
-                    f.create_dataset('inverse_permittivity', data=inv_perm_data, compression='gzip')
-
-                # 2. 创建轻量级副本用于序列化
-                grid_copy = copy.deepcopy(self) # 深拷贝，避免修改原始对象
-
-                # 3. 移除大型数据引用
-                grid_copy._grid.E = None
-                grid_copy._grid.H = None
-                grid_copy._grid.inverse_permittivity = None
-
-                # 4. 清理检测器和源的历史数据
-                if hasattr(grid_copy._grid, 'detectors'):
-                    for detector in grid_copy._grid.detectors:
-                        if hasattr(detector, 'E'):
-                            detector.E = None
-                        if hasattr(detector, 'H'):
-                            detector.H = None
-                        if hasattr(detector, 'detector_values'):
-                            # 清理检测器的历史数据
-                            try:
-                                detector._detector_values = None
-                            except:
-                                pass
-
-                # 5. 转换剩余的张量
-                if bd.__class__ != NumpyBackend:
-                    grid_copy._convert_tensors_to_numpy(grid_copy)
-
-                # 6. 强制垃圾回收
-                gc.collect()
-
-                # 7. 序列化轻量级对象
-                try:
-                    metadata = pickle.dumps(grid_copy)
-                    f.create_dataset('metadata', data=np.frombuffer(metadata, dtype=np.uint8), compression='gzip')
-                except MemoryError:
-                    # 如果仍然内存不足，尝试保存更少的数据
-                    essential_data = {
-                        'grid_xlength': grid_copy._grid_xlength,
-                        'grid_ylength': grid_copy._grid_ylength,
-                        'grid_zlength': grid_copy._grid_zlength,
-                        'grid_spacing_x': grid_copy._grid.grid_spacing_x,
-                        'grid_spacing_y': grid_copy._grid.grid_spacing_y,
-                        'grid_spacing_z': grid_copy._grid.grid_spacing_z,
-                        'folder': grid_copy.folder,
-                        'background_index': grid_copy.background_index
-                    }
-                    metadata = pickle.dumps(essential_data)
-                    f.create_dataset('essential_metadata', data=np.frombuffer(metadata, dtype=np.uint8),
-                                     compression='gzip')
-                    print("Warning: Saved essential data only due to memory constraints")
-
-        except Exception as e:
-            print(f"Error saving simulation: {e}")
-            # 尝试保存到 NPZ 格式作为备选
-            try:
-                essential_data = {
-                    'grid_xlength': self._grid_xlength,
-                    'grid_ylength': self._grid_ylength,
-                    'grid_zlength': self._grid_zlength,
-                    'folder': self.folder
-                }
-                np.savez(os.path.join(self.folder, "saved_grid_essential.npz"), **essential_data)
-                print("Saved essential data to NPZ format as fallback")
-            except:
-                print("Failed to save simulation data")
-        finally:
-            gc.collect()
+        save_grid(self)
 
     @staticmethod
     def read_simulation_old(folder: str = None):
@@ -1446,45 +1335,22 @@ class Grid:
     @staticmethod
     def read_simulation(folder: str = None):
         """读取 HDF5 保存的数据
-        read the saved grid from a folder using HDF5 format."""
+        Read HDF5 checkpoints, restoring v2 tensors on the active Torch backend.
+        The NumPy backend loads all fields as NumPy arrays. Dtypes are preserved.
+        """
 
         if not folder:
             raise ValueError("Folder path is required")
 
-        h5_path = os.path.join(folder, "saved_grid.h5")
-        if os.path.exists(h5_path):
-            with h5py.File(h5_path, 'r') as f:
-                # 恢复对象结构 - 从数据集读取而不是属性
-                if 'metadata' in f:
-                    # 从数据集恢复
-                    metadata_bytes = f['metadata'][...].tobytes()
-                    grid_obj = pickle.loads(metadata_bytes)
-                else:
-                    raise KeyError("No metadata found in the HDF5 file")
+        if os.path.exists(os.path.join(folder, "saved_grid.h5")):
+            from ._simulation_io import read_grid
 
-                # 恢复大型数据
-                if 'E' in f:
-                    grid_obj._grid.E = f['E'][...]
-                if 'H' in f:
-                    grid_obj._grid.H = f['H'][...]
-                if 'inverse_permittivity' in f:
-                    grid_obj._grid.inverse_permittivity = f['inverse_permittivity'][...]
+            return read_grid(folder)
 
-            return grid_obj
-
-        # 兼容旧格式
         npz_path = os.path.join(folder, "saved_grid.npz")
         if os.path.exists(npz_path):
-            readings = np.load(npz_path, allow_pickle=True)
-            return pickle.loads(readings['serialized_instance'])
-
-        raise FileNotFoundError("No saved simulation found in the specified folder")
-
-        # 兼容旧格式
-        npz_path = os.path.join(folder, "saved_grid.npz")
-        if os.path.exists(npz_path):
-            readings = np.load(npz_path, allow_pickle=True)
-            return pickle.loads(readings['serialized_instance'])
+            with np.load(npz_path, allow_pickle=True) as readings:
+                return pickle.loads(readings["serialized_instance"])
 
         raise FileNotFoundError("No saved simulation found in the specified folder")
 
@@ -1500,8 +1366,8 @@ class Grid:
             raise ValueError("Parameter name_det should not be None")
         if not folder:
             folder = self.folder
-        E_path = f"{folder}\\{name_det}_E.h5"
-        H_path = f"{folder}\\{name_det}_H.h5"
+        E_path = os.path.join(folder, f"{name_det}_E.h5")
+        H_path = os.path.join(folder, f"{name_det}_H.h5")
 
         # 打开 HDF5 文件
         for path in [E_path, H_path]:
@@ -1541,8 +1407,8 @@ class Grid:
         grid_sliced = Grid(grid_xlength=x_slice[1] - x_slice[0], grid_ylength=y_slice[1] - y_slice[0],
                            grid_zlength=z_slice[1] - z_slice[0], grid_spacing=grid._grid.grid_spacing,
                            permittivity=self.background_index ** 2, foldername="%s_sliced_grid" % grid.folder)
-        grid_sliced._grid.inverse_permittivity = grid._grid.inverse_permittivity[x_slice[0]:x_slice[1],
-                                                 y_slice[0]:y_slice[1], z_slice[0]:z_slice[1]]
+        region = slice(*x_slice), slice(*y_slice), slice(*z_slice)
+        grid_sliced._grid.inverse_permittivity = grid._grid.inverse_permittivity_region(region)
 
         return grid_sliced
 
@@ -1705,7 +1571,7 @@ class Grid:
         # FIXME: 由于detector数据保存方式的修改，该函数目前无法使用。需要读取h5文件
         if not axis:
             # Tell which dimension to draw automatically
-            dims_with_size_one = [i for i, size in enumerate(grid._grid.inverse_permittivity.shape) if size == 1]
+            dims_with_size_one = [i for i, size in enumerate(grid._grid.shape) if size == 1]
             if not dims_with_size_one:
                 raise ValueError("Parameter 'axis' should not be None for 3D simulation")
             axis = conversions.number_to_letter(dims_with_size_one[0])

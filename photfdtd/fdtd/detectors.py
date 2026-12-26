@@ -6,7 +6,7 @@ Available Detectors:
 
 """
 
-## Imports
+import os
 
 # typing
 from .typing_ import ListOrSlice, Tuple, List
@@ -24,68 +24,135 @@ import h5py
 from numpy import cross
 
 
-## Detector
-class LineDetector:
-    """ A detector along a line in the FDTD grid """
+class _FieldDetector:
+    """Collect independent field snapshots and stream runs to HDF5."""
 
     def __init__(self, name=None):
-        """Create a line detector
-
-        Args:
-            name: name of the Detector
-
-        """
         self.grid = None
         self.E = []
         self.H = []
         self.name = name
 
-    def _register_grid(
-            self, grid, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
-    ):
-        """Register a grid to the detector
-
-        Args:
-            grid, the grid to place the detector into
-            x: the x-location of the detector in the grid
-            y: the y-location of the detector in the grid
-            z: the z-location of the detector in the grid
-
-        Note:
-            As its name suggests, this detector is a LINE detector.
-            Hence the detector spans the diagonal of the cube
-            defined by the slices in the grid.
-        """
-        if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                print(f"The grid already has an attribute with name {self.name}")
-                return
-
+    def _register_grid(self, grid, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice):
+        if self.name is not None and hasattr(grid, self.name):
+            print(f"The grid already has an attribute with name {self.name}")
+            return
         self.grid = grid
-        self.grid.detectors.append(self)
-
-
+        mirror = getattr(grid, "_symmetry", None)
+        self._domain_shape = mirror.full_shape if mirror else grid.shape
         self.x, self.y, self.z = self._handle_slices(x, y, z)
-        # 这样写的话线监视器必须平行于轴
+        self._prepare_indices()
+        if mirror and mirror.signs:
+            block = isinstance(self, BlockDetector)
+            self._plans = {
+                field: mirror.sampling_plan((self.x, self.y, self.z), field == "E", block)
+                for field in ("E", "H")
+            }
+        if self.name is not None:
+            setattr(grid, self.name, self)
+        grid.detectors.append(self)
 
     def __init_h5file__(self):
-        if self.x[-1] - self.x[0] != 0:
-            l = self.x[-1] - self.x[0] + 1
-        elif self.y[-1] - self.y[0] != 0:
-            l = self.y[-1] - self.y[0] + 1
+        """Append consecutive runs; a reset clock begins a fresh recording."""
+        self._prepare_indices()
+        target = os.path.join(self.grid.folder, str(self.name))
+        continuing = self.grid.time_steps_passed and getattr(self, "_target", None) == target
+        self._target = target
+        if self.grid.total_time > 0:
+            self._run_end = self.grid.time_steps_passed + self.grid.total_time
+        for field, convert in (("E", simE_to_worldE), ("H", simH_to_worldH)):
+            mode = "a" if continuing else "w"
+            with h5py.File(f"{target}_{field}.h5", mode) as f:
+                if field not in f:
+                    f.create_dataset(field, shape=(0, *self._sample_shape),
+                                     maxshape=(None, *self._sample_shape), dtype="float32")
+            # Include any manual steps collected before this run.
+            if getattr(self, field):
+                self._flush(field, convert)
+
+    @staticmethod
+    def _batch_size(sample):
+        # Bound each field's unconverted write buffer to 8 MiB (or one sample).
+        return min(1000, max(1, (8 * 1024 * 1024) // max(1, sample.nbytes)))
+
+    def _flush(self, field, convert):
+        history = getattr(self, field)
+        with h5py.File(f"{self._target}_{field}.h5", "r+") as f:
+            dataset = f[field]
+            start = dataset.shape[0]
+            end = start + len(history)
+            batch = self._batch_size(history[0])
+            dataset.resize(end, axis=0)
+            try:
+                for offset in range(0, len(history), batch):
+                    chunk = history[offset:offset + batch]
+                    samples = bd.stack(chunk) if len(chunk) > 1 else chunk[0][None]
+                    dataset[start + offset:start + offset + len(chunk)] = bd.numpy(convert(samples))
+            except Exception:
+                dataset.resize(start, axis=0)
+                raise
+        setattr(self, field, [])
+
+    def _record(self, field, convert):
+        if not hasattr(self, "_indices"):  # grids saved before index caching
+            self._prepare_indices()
+        data = getattr(self.grid, field)
+        if hasattr(self, "_plans"):
+            sample = self.grid._symmetry.gather(data, self._plans[field])
         else:
-            l = self.z[-1] - self.z[0] + 1
-        self.flag_per_thousand_dt = 0
-        with h5py.File(self.grid.folder + f"//{self.name}_E.h5", "w") as f:
-            f.create_dataset(
-                "E", shape=(self.grid.total_time, l, 3), dtype="float32"
-            )
-        with h5py.File(self.grid.folder + f"//{self.name}_H.h5", "w") as f:
-            f.create_dataset(
-                "H", shape=(self.grid.total_time, l, 3), dtype="float32"
-            )
+            sample = self._snapshot(data)
+        history = getattr(self, field)
+        history.append(sample)
+        # Outside grid.run(), direct step() retains every snapshot in RAM.
+        if not hasattr(self, "_run_end"):
+            return
+        batch = self._batch_size(sample)
+        final = self.grid.time_steps_passed + 1 == self._run_end
+        if len(history) >= batch or final:
+            self._flush(field, convert)
+        if final and field == "H":
+            del self._run_end
+
+    def detect_E(self):
+        self._record("E", simE_to_worldE)
+
+    def detect_H(self):
+        self._record("H", simH_to_worldH)
+
+    def real_E(self):
+        data = bd.stack(self.E) if isinstance(self.E, list) else self.E
+        return simE_to_worldE(data)
+
+    def real_H(self):
+        data = bd.stack(self.H) if isinstance(self.H, list) else self.H
+        return simH_to_worldH(data)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}(name={repr(self.name)})"
+
+    def __str__(self):
+        s = "    " + repr(self) + "\n"
+        x = f"[{self.x[0]}, ... , {self.x[-1]}]"
+        y = f"[{self.y[0]}, ... , {self.y[-1]}]"
+        z = f"[{self.z[0]}, ... , {self.z[-1]}]"
+        s += f"        @ x={x}, y={y}, z={z}\n"
+        return s
+
+    def detector_values(self):
+        """ outputs what detector detects """
+        return {"E": self.E, "H": self.H}
+
+
+class LineDetector(_FieldDetector):
+    """A detector along the diagonal defined by the grid slices."""
+
+    def _prepare_indices(self):
+        self._indices = tuple(bd.array(axis, dtype=bd.int) for axis in (self.x, self.y, self.z))
+        self._sample_shape = (len(self.x), 3)
+
+    def _snapshot(self, field):
+        return field[self._indices]
+
     def _handle_slices(
             self, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
     ) -> Tuple[List, List, List]:
@@ -126,100 +193,16 @@ class LineDetector:
         x0 = x.start if x.start is not None else 0
         y0 = y.start if y.start is not None else 0
         z0 = z.start if z.start is not None else 0
-        x1 = x.stop if x.stop is not None else self.grid.Nx
-        y1 = y.stop if y.stop is not None else self.grid.Ny
-        z1 = z.stop if z.stop is not None else self.grid.Nz
+        x1 = x.stop if x.stop is not None else self._domain_shape[0]
+        y1 = y.stop if y.stop is not None else self._domain_shape[1]
+        z1 = z.stop if z.stop is not None else self._domain_shape[2]
 
         # we can now convert these coordinates into index lists
-        m = max(abs(x1 - x0), abs(y1 - y0), abs(z1 - z0))
+        m = max(1, abs(x1 - x0), abs(y1 - y0), abs(z1 - z0))
         x = [v.item() for v in bd.array(bd.linspace(x0, x1, m, endpoint=False), bd.int)]
         y = [v.item() for v in bd.array(bd.linspace(y0, y1, m, endpoint=False), bd.int)]
         z = [v.item() for v in bd.array(bd.linspace(z0, z1, m, endpoint=False), bd.int)]
         return x, y, z
-
-    def detect_E(self):
-        """ detect the electric field at a certain location in the grid """
-        # TODO: there is a performance bottleneck here (indexing with lists)
-        E = self.grid.E[self.x, self.y, self.z]
-        self.E.append(E)
-
-        # Newly added
-        if (self.grid.time_steps_passed != 0 and (
-                self.grid.time_steps_passed + 1) % 1000 == 0) or (self.grid.time_steps_passed + 1) == self.grid.total_time:
-            self.flag_per_thousand_dt += 1
-
-            # 计算当前批次的起始和结束索引
-            start_idx = (self.flag_per_thousand_dt - 1) * 1000
-            end_idx = min(self.grid.time_steps_passed, self.flag_per_thousand_dt * 1000)
-
-            with h5py.File(self.grid.folder + f"//{self.name}_E.h5", "a") as f:
-                dset = f["E"]
-                # 存储数据，确保不会超出 E 的实际大小
-                dset[start_idx:end_idx] = bd.numpy(self.real_E())[:end_idx - start_idx]
-            print(f"Detector {self.name} saved E data from {start_idx} to {end_idx}")
-            self.E = []
-
-    # def detect_E_new(self):
-    #     """ detect and save as h5py file at the same time, not saving in RAM """
-    #     E = self.grid.E[self.x, self.y, self.z]
-    #     with h5py.File(self.grid.folder + f"//{self.name}_E.h5", "a") as f:
-    #         dset = f["E"]
-    #         dset.resize(self.grid.time_steps_passed + 1, axis=0)  # 扩展 q 维度
-    #         dset[self.grid.time_steps_passed] = E  # 存储新的时间步数据
-
-    def detect_H(self):
-        """ detect the magnetic field at a certain location in the grid """
-        # TODO: there is a performance bottleneck here (indexing with lists)
-        H = self.grid.H[self.x, self.y, self.z]
-        self.H.append(H)
-
-        # Newly added
-        if (self.grid.time_steps_passed != 0 and (
-                self.grid.time_steps_passed + 1) % 1000 == 0) or (self.grid.time_steps_passed + 1) == self.grid.total_time:
-
-            # 计算当前批次的起始和结束索引
-            start_idx = (self.flag_per_thousand_dt - 1) * 1000
-            end_idx = min(self.grid.time_steps_passed, self.flag_per_thousand_dt * 1000)
-
-            with h5py.File(self.grid.folder + f"//{self.name}_H.h5", "a") as f:
-                dset = f["H"]
-                # 存储数据，确保不会超出 H 的实际大小
-                dset[start_idx:end_idx] = bd.numpy(self.real_H())[:end_idx - start_idx]
-            print(f"Detector {self.name} saved H data from {start_idx} to {end_idx}")
-            self.H = []
-
-    # def detect_H_new(self):
-    #     """ detect and save as h5py file at the same time, not saving in RAM """
-    #     H = self.grid.H[self.x, self.y, self.z]
-    #     with h5py.File(self.grid.folder + f"//{self.name}_H.h5", "a") as f:
-    #         dset = f["H"]
-    #         dset.resize(self.grid.time_steps_passed + 1, axis=0)  # 扩展 q 维度
-    #         dset[self.grid.time_steps_passed] = H  # 存储新的时间步数据
-
-    def __repr__(self):
-        return f"{self.__class__.__name__}(name={repr(self.name)})"
-
-    def __str__(self):
-        s = "    " + repr(self) + "\n"
-        x = f"[{self.x[0]}, ... , {self.x[-1]}]"
-        y = f"[{self.y[0]}, ... , {self.y[-1]}]"
-        z = f"[{self.z[0]}, ... , {self.z[-1]}]"
-        s += f"        @ x={x}, y={y}, z={z}\n"
-        return s
-
-    def detector_values(self):
-        """ outputs what detector detects """
-        return {"E": self.E, "H": self.H}
-
-    @property
-    def real_E(self):
-        # 光源
-        # The source is using simE unit so t
-        return simE_to_worldE(bd.stack(self.E))
-
-    @property
-    def real_H(self):
-        return simH_to_worldH(bd.stack(self.H))
 
     @property
     def poynting(self):
@@ -235,216 +218,51 @@ class LineDetector:
         # * self.grid.grid_spacing_x * self.grid.grid_spacing_y
         return bd.sum(self.poynting, axis=1, keepdims=True)
 
-    def real_E(self):
-        from .conversions import simE_to_worldE
-        if isinstance(self.E, list):
-            self.E = bd.stack(self.E)
-        return simE_to_worldE(self.E)
 
-
-    def real_H(self):
-        from .conversions import simH_to_worldH
-        if isinstance(self.H, list):
-            self.H = bd.stack(self.H)
-        return simH_to_worldH(self.H)
-
-
-# is the "detector" paradigm necessary? Can we just flag a segment of the base mesh to be
-# stored per timestep?
-
-## BlockDetector
-class BlockDetector:
-    """ A detector along a block in the FDTD grid """
-
-    """ Basic copy of LineDetector code, changed detect functions """
+class BlockDetector(_FieldDetector):
+    """A detector over a Cartesian block, including both slice endpoints."""
 
     def __init__(self, name=None, axis="y"):
-        """Create a block detector
-
-        Args:
-            name: name of the Detector
-
-        """
-        self.grid = None
-        self.E = []
-        self.H = []
+        super().__init__(name)
         self.axis = axis
-        self.name = name
 
-    def _register_grid(
-            self, grid, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
-    ):
-        """Register a grid to the detector
+    def _handle_slices(self, x, y, z):
+        def coordinates(key, extent):
+            if isinstance(key, list):
+                return key
+            start = key.start if key.start is not None else 0
+            stop = key.stop if key.stop is not None else extent - 1
+            # The high-level API uses equal endpoints for a single plane.
+            if stop == extent:
+                stop -= 1
+            return list(range(start, stop + 1))
 
-        Args:
-            grid: the grid to place the detector into
-            x: the x-location of the detector in the grid
-            y: the y-location of the detector in the grid
-            z: the z-location of the detector in the grid
+        return tuple(coordinates(key, size) for key, size in zip((x, y, z), self._domain_shape))
 
-        Note:
-            As its name suggests, this detector is a BLOCK detector.
-            Hence the detector spans the VOLUME of the cube
-            defined by the slices in the grid.
-        """
-        if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                print(f"The grid already has an attribute with name {self.name}")
-                return
-
-        self.grid = grid
-        self.grid.detectors.append(self)
-
-
-        self.x, self.y, self.z = self._handle_slices(x, y, z)
-
-    def __init_h5file__(self):
-        self.flag_per_thousand_dt = 0
-        with h5py.File(self.grid.folder + f"//{self.name}_E.h5", "w") as f:
-            f.create_dataset(
-                "E", shape=(self.grid.total_time, len(self.x), len(self.y), len(self.z), 3), dtype="float32"
+    def _prepare_indices(self):
+        axes = (self.x, self.y, self.z)
+        self._sample_shape = (len(self.x), len(self.y), len(self.z), 3)
+        self._rectangular = all(
+            axis and 0 <= axis[0] and axis[-1] < extent
+            and axis == list(range(axis[0], axis[-1] + 1))
+            for axis, extent in zip(axes, self.grid.shape)
+        )
+        if self._rectangular:
+            self._indices = tuple(slice(axis[0], axis[-1] + 1) for axis in axes)
+        else:
+            # Broadcast indexed coordinates without constructing a dense mesh.
+            self._indices = (
+                bd.array(self.x, dtype=bd.int)[:, None, None],
+                bd.array(self.y, dtype=bd.int)[None, :, None],
+                bd.array(self.z, dtype=bd.int)[None, None, :],
             )
-        with h5py.File(self.grid.folder + f"//{self.name}_H.h5", "w") as f:
-            f.create_dataset(
-                "H", shape=(self.grid.total_time, len(self.x), len(self.y), len(self.z), 3), dtype="float32"
-            )
-    def _handle_slices(
-            self, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
-    ) -> Tuple[List, List, List]:
-        """Convert slices in the grid to lists
 
-        This is necessary to make the source span the volume
-        defined by the slices.
-
-        Args:
-            x: The x-location of the volume in the grid
-            y: The y-location of the volume in the grid
-            z: The z-location of the volume in the grid
-
-        Returns:
-            x, y, z: the x, y and z coordinates of the source as lists
-
-        """
-
-        # if list-indices were chosen:
-        if isinstance(x, list) and isinstance(y, list) and isinstance(z, list):
-            if len(x) != len(y) or len(y) != len(z) or len(z) != len(x):
-                raise IndexError(
-                    "sources require grid to be indexed with slices or equal length list-indices"
-                )
-            return x, y, z
-
-        # if a combination of list-indices and slices were chosen,
-        # convert the list-indices to slices.
-        # TODO: maybe issue a warning here?
-        if isinstance(x, list):
-            x = slice(x[0], x[-1], None)
-        if isinstance(y, list):
-            y = slice(y[0], y[-1], None)
-        if isinstance(z, list):
-            z = slice(z[0], z[-1], None)
-
-        # if we get here, we can assume slices:
-        x0 = x.start if x.start is not None else 0
-        y0 = y.start if y.start is not None else 0
-        z0 = z.start if z.start is not None else 0
-        x1 = x.stop if x.stop is not None else self.grid.Nx
-        y1 = y.stop if y.stop is not None else self.grid.Ny
-        z1 = z.stop if z.stop is not None else self.grid.Nz
-
-        # we can now convert these coordinates into index lists
-        x = [v.item() for v in bd.arange(x0, x1 + 1)]
-        y = [v.item() for v in bd.arange(y0, y1 + 1)]
-        z = [v.item() for v in bd.arange(z0, z1 + 1)]
-        return x, y, z
-
-    def detect_E(self):
-        """ detect the electric field at a certain location in the grid """
-        # TODO: there is a performance bottleneck here (indexing with lists)
-        E = []
-        for i, row in enumerate(self.x):
-            E.append([])
-            for j, col in enumerate(self.y):
-                E[i].append([])
-                for pillar in self.z:
-                    E[i][j].append(self.grid.E[row, col, [pillar]][0])
-        # E = self.grid.E[self.x, self.y, self.z]
-        self.E.append(E)
-
-        # Newly added
-        if (self.grid.time_steps_passed != 0 and (
-                self.grid.time_steps_passed + 1) % 1000 == 0) or (self.grid.time_steps_passed + 1) == self.grid.total_time:
-            self.flag_per_thousand_dt += 1
-
-            # 计算当前批次的起始和结束索引
-            start_idx = (self.flag_per_thousand_dt - 1) * 1000
-            end_idx = min(self.grid.time_steps_passed, self.flag_per_thousand_dt * 1000)
-
-            with h5py.File(self.grid.folder + f"//{self.name}_E.h5", "a") as f:
-                dset = f["E"]
-                # 存储数据，确保不会超出 E 的实际大小
-                dset[start_idx:end_idx] = bd.numpy(self.real_E())[:end_idx - start_idx]
-            print(f"Detector {self.name} saved E data from {start_idx} to {end_idx}")
-            self.E = []
-
-    def detect_H(self):
-        """ detect the magnetic field at a certain location in the grid """
-        # TODO: there is a performance bottleneck here (indexing with lists)
-        H = []
-        for i, row in enumerate(self.x):
-            H.append([])
-            for j, col in enumerate(self.y):
-                H[i].append([])
-                for pillar in self.z:
-                    H[i][j].append(self.grid.H[row, col, [pillar]][0])
-        # H = self.grid.H[self.x, self.y, self.z]
-        self.H.append(H)
-
-        # Newly added
-        if (self.grid.time_steps_passed != 0 and (
-                self.grid.time_steps_passed + 1) % 1000 == 0) or (self.grid.time_steps_passed + 1) == self.grid.total_time:
-
-            # 计算当前批次的起始和结束索引
-            start_idx = (self.flag_per_thousand_dt - 1) * 1000
-            end_idx = min(self.grid.time_steps_passed, self.flag_per_thousand_dt * 1000)
-
-            with h5py.File(self.grid.folder + f"//{self.name}_H.h5", "a") as f:
-                dset = f["H"]
-                # 存储数据，确保不会超出 H 的实际大小
-                dset[start_idx:end_idx] = bd.numpy(self.real_H())[:end_idx - start_idx]
-            print(f"Detector {self.name} saved H data from {start_idx} to {end_idx}")
-            print(f"{self.grid.time_steps_passed} time steps passed")
-            self.H = []
-
-    def __repr__(self):
-        return f"{self.__class__.__name__}(name={repr(self.name)})"
-
-    def __str__(self):
-        s = "    " + repr(self) + "\n"
-        x = f"[{self.x[0]}, ... , {self.x[-1]}]"
-        y = f"[{self.y[0]}, ... , {self.y[-1]}]"
-        z = f"[{self.z[0]}, ... , {self.z[-1]}]"
-        s += f"        @ x={x}, y={y}, z={z}\n"
-        return s
-
-    def detector_values(self):
-        """ outputs what detector detects """
-        return {"E": self.E, "H": self.H}
-
-    def real_E(self):
-        from .conversions import simE_to_worldE
-        if isinstance(self.E, list):
-            self.E = bd.stack(self.E)
-        return simE_to_worldE(self.E)
-
-
-    def real_H(self):
-        from .conversions import simH_to_worldH
-        if isinstance(self.H, list):
-            self.H = bd.stack(self.H)
-        return simH_to_worldH(self.H)
+    def _snapshot(self, field):
+        sample = field[self._indices]
+        if self._rectangular:
+            # A basic slice aliases the live grid and would change on every step.
+            return sample.clone() if hasattr(sample, "clone") else sample.copy()
+        return sample
 
 
 ## CurrentDetector

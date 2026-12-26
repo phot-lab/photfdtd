@@ -1,0 +1,125 @@
+"""Mirror reduction for staggered Yee fields, with PEC outer termination."""
+
+import numpy as np
+
+from .backend import backend as bd
+
+
+class MirrorDomain:
+    """Keep the low half of each selected axis and one staggered mirror plane."""
+
+    def __init__(self, shape, symmetry, pec_axes):
+        self.full_shape = tuple(shape)
+        self.signs = {}
+        for name, sign in (symmetry or {}).items():
+            if name not in ("x", "y", "z") or isinstance(sign, bool) or sign not in (-1, 1):
+                raise ValueError("symmetry maps x, y or z to +1 or -1")
+            axis = "xyz".index(name)
+            if shape[axis] < 4:
+                raise ValueError("Each mirror axis needs at least four cells")
+            self.signs[axis] = int(sign)
+        self.pec = set(self.signs)
+        for name in pec_axes:
+            if name not in ("x", "y", "z") or shape["xyz".index(name)] < 2:
+                raise ValueError("PEC termination requires a non-singleton x, y or z axis")
+            self.pec.add("xyz".index(name))
+        self.shape = tuple(n // 2 + 1 if a in self.signs else n for a, n in enumerate(shape))
+
+    def _reflection(self, axis, component, electric):
+        # E-normal and H-tangential live half a cell above the integer node.
+        half_step = (axis == component) == electric
+        end = self.full_shape[axis] - 1 - int(half_step)
+        sign = -self.signs[axis] if half_step else self.signs[axis]
+        return end, sign
+
+    def apply(self, field, electric):
+        """Enforce outer PEC, then fill the center face after source injection."""
+        for axis in self.pec:
+            plane = field.swapaxes(axis, 0)
+            for component in range(3):
+                half_step = (axis == component) == electric
+                values = plane[..., component]
+                if not half_step:
+                    values[0] = 0
+                if axis not in self.signs:
+                    # The trailing half-step lies outside the physical domain.
+                    values[-1] = 0
+                    continue
+                end, sign = self._reflection(axis, component, electric)
+                if end % 2 == 0 and sign == -1:
+                    values[end // 2] = 0
+                last = self.shape[axis] - 1
+                if 2 * last > end:
+                    values[last] = sign * values[end - last]
+
+    def validate_source(self, coordinates, polarization):
+        """Reject sources on ghost cells or identically zero electric nodes."""
+        component = "xyz".index(polarization)
+        for axis in self.pec:
+            points = coordinates[axis]
+            if isinstance(points, slice):
+                start = 0 if points.start is None else points.start
+                stop = self.shape[axis] if points.stop is None else points.stop
+                points = (start, max(start, stop - 1))
+            if min(points) < 0 or max(points) >= self.shape[axis]:
+                raise ValueError("Source must lie in the retained domain")
+            if min(points) == 0 and component != axis:
+                raise ValueError("Tangential electric source on a PEC wall")
+            if axis in self.signs:
+                end, sign = self._reflection(axis, component, True)
+                if 2 * max(points) > end:
+                    raise ValueError("Specify only the retained copy of a mirrored source")
+                if 2 * max(points) == end and sign == -1:
+                    raise ValueError("Odd source component vanishes on the symmetry plane")
+            elif max(points) == self.shape[axis] - 1:
+                raise ValueError("Source lies on the outer PEC termination")
+
+    def sampling_plan(self, coordinates, electric, block):
+        """Map a detector's full-domain coordinate vectors once per component."""
+        vectors = []
+        for axis, axis_points in enumerate(coordinates):
+            size = self.full_shape[axis]
+            points = np.asarray(axis_points, dtype=np.int64)
+            if np.any((points >= size) | (points < -size)):
+                raise IndexError("Detector coordinates outside the full grid")
+            points = points % size
+            if block:
+                dimensions = [1, 1, 1]
+                dimensions[axis] = points.size
+                points = points.reshape(dimensions)
+            vectors.append(points)
+
+        plan = []
+        for component in range(3):
+            indices, factors = [], []
+            for axis, points in enumerate(vectors):
+                if axis in self.signs:
+                    end, sign = self._reflection(axis, component, electric)
+                    factor = np.where(points > end, 0, np.where(2 * points > end, sign, 1))
+                    points = np.maximum(0, np.minimum(points, end - points))
+                    if np.any(factor != 1):
+                        factors.append(bd.array(factor, dtype=bd.int))
+                indices.append(bd.array(points, dtype=bd.int))
+            plan.append((tuple(indices) + (component,), factors))
+        return plan
+
+    @staticmethod
+    def gather(field, plan):
+        samples = []
+        for indices, factors in plan:
+            values = field[indices]
+            for factor in factors:
+                values *= factor
+            samples.append(values)
+        return bd.stack(samples, -1)
+
+    def full_field(self, field, electric):
+        """Expand only on explicit request. Keep temporary storage to one component."""
+        coordinates = tuple(np.arange(length) for length in self.full_shape)
+        plan = self.sampling_plan(coordinates, electric, block=True)
+        output = bd.zeros((*self.full_shape, 3), dtype=field.dtype)
+        for component, (indices, factors) in enumerate(plan):
+            output[..., component] = field[indices]
+            for factor in factors:
+                output[..., component] *= factor
+        return output

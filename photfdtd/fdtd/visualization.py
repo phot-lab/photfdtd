@@ -132,18 +132,18 @@ def plot_structure(
         plt.plot([], lw=3, color=srccolor, label="Sources")
         plt.plot([], lw=3, color=detcolor, label="Detectors")
 
-    # Grid energy
+    # Slice first: plotting a plane must not expand the full material map.
+    region = tuple(slice(None) if point is None else point for point in (x, y, z))
     if not show_energy:
-        grid_energy = bd.zeros_like(grid.E[:,:,:,-1])
+        grid_energy = bd.zeros_like(grid.E[region + (-1,)]).T
     else:
-        grid_energy = bd.sum(grid.E ** 2 + grid.H ** 2, -1)
+        grid_energy = bd.sum(grid.E[region] ** 2 + grid.H[region] ** 2, -1).T
     if x is not None:
         assert grid.Ny > 1 and grid.Nz > 1
         xlabel, ylabel = "y/um", "z/um"
         Nx, Ny = grid.Ny, grid.Nz
         pbx, pby = _PeriodicBoundaryY, _PeriodicBoundaryZ
         pmlxl, pmlxh, pmlyl, pmlyh = _PMLYlow, _PMLYhigh, _PMLZlow, _PMLZhigh
-        grid_energy = grid_energy[x, :, :].T
         plt.xlabel(xlabel)
         plt.ylabel(ylabel)
         plt.ylim(-1, Ny)
@@ -154,7 +154,6 @@ def plot_structure(
         Nx, Ny = grid.Nx, grid.Nz
         pbx, pby = _PeriodicBoundaryX, _PeriodicBoundaryZ
         pmlxl, pmlxh, pmlyl, pmlyh = _PMLXlow, _PMLXhigh, _PMLZlow, _PMLZhigh
-        grid_energy = grid_energy[:, y, :].T
         plt.xlabel(xlabel)
         plt.ylabel(ylabel)
         plt.gca().yaxis.set_ticks_position('left')
@@ -165,7 +164,6 @@ def plot_structure(
         Nx, Ny = grid.Nx, grid.Ny
         pbx, pby = _PeriodicBoundaryX, _PeriodicBoundaryY
         pmlxl, pmlxh, pmlyl, pmlyh = _PMLXlow, _PMLXhigh, _PMLYlow, _PMLYhigh
-        grid_energy = grid_energy[:, :, z].T
         plt.xlabel(xlabel)
         plt.ylabel(ylabel)
         plt.ylim(-1, Ny)
@@ -322,20 +320,10 @@ def plot_structure(
     # 只显示波导结构的轮廓，而不显示整个波导
     if show_structure:
         if geo is None:
-            # if bd.__class__ == TorchCudaBackend:
-            inv_eps = bd.numpy(grid.inverse_permittivity)
-            # else:
-            #     inv_eps = grid.inverse_permittivity
-            geo = bd.sqrt(1 / inv_eps)
-
-        # geo是四维矩阵
-        geo = geo[:, :, :, -1]
-        if x is not None:
-            n_to_draw = geo[x, :, :]
-        elif y is not None:
-            n_to_draw = geo[:, y, :]
-        elif z is not None:
-            n_to_draw = geo[:, :, z]
+            inv_eps = grid.inverse_permittivity_region(region)
+            n_to_draw = bd.sqrt(1 / inv_eps[..., -1])
+        else:
+            n_to_draw = geo[region + (-1,)]
         # n_to_draw /= n_to_draw.max()
         contour_data = where(bd.numpy(n_to_draw) != bd.numpy(background_index), 1, 0)
         plt.contour(contour_data.T, colors='black', linewidths=1)
@@ -423,7 +411,7 @@ def save_fig(grid,
     """
     if not axis:
         # Tell which dimension to draw automatically
-        dims_with_size_one = [i for i, size in enumerate(grid._grid.inverse_permittivity.shape) if size == 1]
+        dims_with_size_one = [i for i, size in enumerate(grid._grid.shape) if size == 1]
         if not dims_with_size_one:
             axis = "y"
         else:
@@ -431,7 +419,7 @@ def save_fig(grid,
 
     if axis_index is None:
         if axis_number is None:
-            axis_index = int(grid._grid.Ny / 2)
+            axis_index = grid._grid.shape["xyz".index(axis.lower())] // 2
         else:
             axis_index = axis_number
 
@@ -479,7 +467,7 @@ def plot_n(grid,
     """
     if not axis:
         # Tell which dimension to draw automatically
-        dims_with_size_one = [i for i, size in enumerate(grid._grid.inverse_permittivity.shape) if size == 1]
+        dims_with_size_one = [i for i, size in enumerate(grid._grid.shape) if size == 1]
         if not dims_with_size_one:
             axis = "y"
             axis_index = int(grid._grid.Ny / 2)
@@ -489,18 +477,10 @@ def plot_n(grid,
     if not filepath:
         filepath = grid.folder
     grid = grid._grid
-    geometry = bd.sqrt(1 / bd.to_float(grid.inverse_permittivity))
     axis = axis.lower()
-
-    # 去掉作为轴的那一维
-    if axis == 'x':
-        n = geometry[axis_index, :, :, :]
-    elif axis == 'y':
-        n = geometry[:, axis_index, :, :]
-    elif axis == 'z':
-        n = geometry[:, :, axis_index, :]
-    else:
-        raise ValueError('Parameter "axis" should be x, y or z! ')
+    region = [slice(None)] * 3
+    region["xyz".index(axis)] = axis_index
+    n = bd.sqrt(1 / bd.to_float(grid.inverse_permittivity_region(tuple(region))))
     x = n.shape[0]
     y = n.shape[1]
 
@@ -525,7 +505,7 @@ def plot_n(grid,
         y_stick = y * grid.grid_spacing_y * 1e6
     plt.imshow(bd.numpy(n[:, :, 0]), cmap=cm.jet, origin="lower",
                extent=[0, x_stick, 0, y_stick])
-    plt.clim([bd.min(n), bd.max(n)])
+    plt.clim([bd.min(n).item(), bd.max(n).item()])
     plt.colorbar()
     plt.title("refractive_index_real")
     # 保存图片
@@ -869,18 +849,10 @@ def plot_field(grid=None, axis="y", axis_index=0, field="E", field_axis=None, fo
     if show_field:
         cbar = plt.colorbar()
     if show_geometry:
-        geo = bd.sqrt(1 / bd.to_float(grid.inverse_permittivity))
-
-        # geo是四维矩阵，取最后一个维度
-        geo = geo[:, :, :, -1]
-
-        # 根据不同的轴选择截面
-        if axis == "x":
-            n_to_draw = geo[axis_index, :, :]
-        elif axis == "y":
-            n_to_draw = geo[:, axis_index, :]
-        elif axis == "z":
-            n_to_draw = geo[:, :, axis_index]
+        region = [slice(None)] * 3
+        region["xyz".index(axis)] = axis_index
+        inv_eps = grid.inverse_permittivity_region(tuple(region))
+        n_to_draw = bd.sqrt(1 / bd.to_float(inv_eps[..., -1]))
 
         # 创建轮廓数据
         contour_data = bd.where(n_to_draw != bd.array(background_index), 1, 0)
@@ -1173,10 +1145,11 @@ def visualize(grid, axis: object = None, axis_index: int = None, field: str = "E
     # TODO: wl 能自动找到脉冲范围
     if axis is None:
         # 自动检测要绘制的维度
-        dims_with_size_one = [i for i, size in enumerate(grid._grid.inverse_permittivity.shape) if size == 1]
+        dims_with_size_one = [i for i, size in enumerate(grid._grid.shape) if size == 1]
         axis = conversions.number_to_letter(dims_with_size_one[0] if dims_with_size_one else 1)
 
-    axis_index = axis_index or grid._grid.inverse_permittivity.shape[conversions.letter_to_number(axis)] // 2
+    if axis_index is None:
+        axis_index = grid._grid.shape[conversions.letter_to_number(axis)] // 2
 
     # 获取 source 数据
     for s in grid._grid.sources:

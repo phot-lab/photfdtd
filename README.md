@@ -278,6 +278,37 @@ Here are what we got at last.
 ![Transmission through](./docs/figures/Transmission_detector_2.png)
 ![Transmission drop](./docs/figures/Transmission_detector_3.png)
 
+## Mirror symmetry in FDTD 对称与反对称缩域
+
+Pass the **full** dimensions to `Grid`. Each key in `symmetry` retains the low
+half of that axis. The sign is the parity of tangential E and normal H.
+Normal E and tangential H have the opposite parity. Use one axis for a
+half-domain or two for a quarter-domain.
+
+输入完整网格尺寸。下例关于 x 中心面对称、关于 y 中心面反对称，保留低坐标侧四分之一区域。
+仅保留 `{"x": 1}` 即为半域。符号 +1 表示切向 E 和法向 H 同相，法向 E 和切向 H 反相。−1 则相反。
+
+```python
+from photfdtd import Grid
+
+grid = Grid(101, 80, 1, grid_spacing=25e-9, folder="mirror_run",
+            set_PML=False, symmetry={"x": 1, "y": -1})
+assert grid.full_shape == (101, 80, 1)
+assert grid.stored_shape == (51, 41, 1)
+grid.set_PML(pml_width=6)
+grid.set_source(source_type="pointsource", wavelength=1550e-9,
+                pulse_type="cw", polarization="z", x=35, y=28, z=0)
+grid.set_detector(name="probe", x_start=10, x_end=91, y=52, z=0)
+grid.run(time=100, save=False)
+electric, magnetic = grid.read_detector(name_det="probe")
+point = grid.sample_field(65, 51, 0, field="E")
+```
+
+- 每个对称轴至少 4 格，存储区间为 `0..N//2`，包含 Yee 交错分量所需的镜像层。切向 E、法向 H 的镜像索引为 `N-1-i`，法向 E、切向 H 为 `N-2-i`。后者最末格在物理域外，取零。
+- 在保留侧定义材料和源。只放置一个独立源，镜像由分量奇偶性确定。上例的 Ez 源在全域等效为正号 (35,28)、(65,28) 和负号 (35,51)、(65,51)。中心面上奇分量必须为零。材料需按各分量的 Yee 位置镜像，跨面结构只建立保留部分。
+- 线、块探测器及 `sample_field` 使用全域坐标。探测器文件保存 SI 单位，`sample_field` 和 `full_field("E")` 返回仿真单位。仅在需要完整场快照时调用 `full_field`，它会分配全域数组。
+- 对称轴外端采用 PEC 截断，可在其内侧叠加 PML，宽度不超过 `N//2`。显式 PEC 轴的两侧 PML 内界面均采用零电导率的 E 格点，高、低端具有相同的有效吸收范围。全域对照需改用 `pec_axes=("x", "y")`、相同 PML 和全部镜像源。每个轴的网格间距需恒定。此接口用于 FDTD，模式求解及几何绘制使用实际存储区。
+
 ## Other examples 各种光器件使用示例
 In the [examples](examples) directory, you can see examples of various optical devices, e.g. [waveguide_ex.py](examples/waveguide_ex.py) represents an example of a straight waveguide.
 

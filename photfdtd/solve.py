@@ -32,28 +32,23 @@ class Solve:
         :param: axis_index/index: index of the axis choosed 轴上哪点
         :param: filepath: 保存图片的文件夹
         '''
-        if axis_index:
-            index = axis_index
-        if not filepath:
-            filepath = grid.folder
         self.grid = grid._grid
-        self.geometry = np.sqrt(1 / np.float16(self.grid.inverse_permittivity))
-        # for i in range(len(self.grid.objects)):
-        #     self.geometry[self.grid.objects[i].x.start:self.grid.objects[i].x.stop,
-        #     self.grid.objects[i].y.start:self.grid.objects[i].y.stop,
-        #     self.grid.objects[i].z.start:self.grid.objects[i].z.stop] = bd.sqrt(self.grid.objects[i].permittivity)
-
         self.axis = axis.lower()
-        self.index = index
-        self.filepath = filepath
-
-        # 去掉作为轴的那一维
-        if axis == 'x':
-            self.n = self.geometry[index, :, :, :]#原本self.geometry形状是(x, y, z, 3)，self.n形状变成（y，z，3）
-        elif axis == 'y':
-            self.n = self.geometry[:, index, :, :]
-        elif axis == 'z':
-            self.n = self.geometry[:, :, index, :]
+        if self.axis not in ("x", "y", "z"):
+            raise ValueError('Parameter "axis" should be x, y or z!')
+        self.index = index if axis_index is None else axis_index
+        self.filepath = filepath or grid.folder
+        section = [slice(None)] * 3
+        section["xyz".index(self.axis)] = self.index
+        self._section = tuple(section)
+        self._geometry = None
+        if hasattr(self.grid, "inverse_permittivity_region"):
+            section_data = self.grid.inverse_permittivity_region(self._section)
+        else:
+            section_data = self.grid.inverse_permittivity[self._section]
+        self.n = self._indices(section_data)
+        self.x, self.y = self.n.shape[:2]
+        self._transposed = False
         if self.axis == "z":
             self.dx = self.grid.grid_spacing_x * 1e6
             self.dy = self.grid.grid_spacing_y * 1e6
@@ -63,27 +58,46 @@ class Solve:
         elif self.axis == "x":
             self.dx = self.grid.grid_spacing_z * 1e6
             self.dy = self.grid.grid_spacing_y * 1e6
-        else:
-            raise ValueError('Parameter "axis" should be x, y or z! ')
 
-        # 日后加入判断是否是各向异性材料
+    @staticmethod
+    def _indices(inverse_permittivity):
+        if hasattr(inverse_permittivity, "detach"):
+            inverse_permittivity = inverse_permittivity.detach().cpu().numpy()
+        # Keep the established float16 index quantization for real materials.
+        dtype = np.complex128 if np.iscomplexobj(inverse_permittivity) else np.float16
+        result = np.array(inverse_permittivity, dtype=dtype, copy=True)
+        np.divide(1, result, out=result)
+        return np.sqrt(result, out=result)
+
+    @property
+    def geometry(self):
+        """Create the full four-dimensional index volume only on demand."""
+        if self._geometry is None:
+            self._geometry = self._indices(self.grid.inverse_permittivity)
+            plane = self._geometry[self._section]
+            if self._transposed:
+                plane = plane.swapaxes(0, 1)
+            plane[...] = self.n
+            self.n = plane
+        return self._geometry
+
+    @geometry.setter
+    def geometry(self, value):
+        self._geometry = value
+
+    def _orient_section(self):
+        # Match the solver's historical ordering without requiring plot() or
+        # accidentally flipping the axes a second time on repeated plots.
+        if not self._transposed:
+            self.n = self.n.swapaxes(0, 1)
+            self._transposed = True
 
     def plot(self):
-        """
-        绘制截面折射率分布图。
-        # TODO:如果要仿真各向异性材料，代码还需要更加细化
-        :return: None
-        """
-
-        self.x = self.n.shape[0]#取self.n第一个方向的网格点数
-        self.y = self.n.shape[1]
-
-        # It's quite important to transpose n
-        self.n = np.transpose(self.n, [1, 0, 2])#对 self.n 的前两个维度进行转置，为了匹配 imshow 图像显示的坐标系（imshow 默认显示 rows 为 y，columns 为 x）。
-        plt.imshow(self.n[:, :, 0], cmap=cm.jet, origin="lower",
+        """Plot the refractive index of the selected section."""
+        self._orient_section()
+        plt.imshow(self.n[:, :, 0].real, cmap=cm.jet, origin="lower",
                    extent=[0, self.x * self.dx, 0, self.y * self.dy])
-        # plt.axis("tight")
-        plt.clim([np.amin(self.n), np.amax(self.n)])
+        plt.clim([np.amin(self.n.real), np.amax(self.n.real)])
         # plt.xlim((0, self.n.shape[0] * self.grid.grid_spacing * 1e6))
         # plt.ylim((0, self.n.shape[1] * self.grid.grid_spacing * 1e6))
         if self.axis == "x":
@@ -133,42 +147,27 @@ class Solve:
         @param background_index: Background refractive index, no need to set manually
         @return:
         """
+        self._orient_section()
         if background_index is None:
             background_index = self.grid.background_index
-        # NOTE: fdtd的单位是m，而philsol的单位是um
-        if neff == None:
+        if neff is None:
             neff = np.max(self.n)
-        self.lam = lam * 10 ** 6
+        self.lam = lam * 1e6
         self.k = 2 * np.pi / self.lam
-        PML_width_x = lam / 4
-        PML_width_y = lam / 4
-        if x_boundary_low == "pml" and not x_thickness_low:
-            x_thickness_low = PML_width_x
-        if x_boundary_high == "pml" and not x_thickness_high:
-            x_thickness_high = PML_width_x
-        if y_boundary_low == "pml" and not y_thickness_low:
-            y_thickness_low = PML_width_y
-        if y_boundary_high == "pml" and not y_thickness_high:
-            y_thickness_high = PML_width_y
-        try:
-            if self.axis == "x":#将以m单位转为网格大小为单位，返回网格点数
-                x_thickness_low, x_thickness_high, y_thickness_low, y_thickness_high = \
-                    self.grid._handle_distance(x_thickness_low, "y"), self.grid._handle_distance(x_thickness_high, "y"), \
-                    self.grid._handle_distance(y_thickness_low, "z"), self.grid._handle_distance(y_thickness_high, "z"),
-            if self.axis == "y":
-                x_thickness_low, x_thickness_high, y_thickness_low, y_thickness_high = \
-                    self.grid._handle_distance(x_thickness_low, "x"), self.grid._handle_distance(x_thickness_high, "x"), \
-                    self.grid._handle_distance(y_thickness_low, "z"), self.grid._handle_distance(y_thickness_high, "z"),
-            if self.axis == "z":
-                x_thickness_low, x_thickness_high, y_thickness_low, y_thickness_high = \
-                    self.grid._handle_distance(x_thickness_low, "x"), self.grid._handle_distance(x_thickness_high, "x"), \
-                    self.grid._handle_distance(y_thickness_low, "y"), self.grid._handle_distance(y_thickness_high, "y"),
-        except:
-            pass
 
-        # Calculate modes
-        # FIXME: 检查pml边界的四个方向是否有问题
-        # Note the units in philsol are in um
+        # Resolve each active wall separately. An omitted wall must not
+        # prevent conversion of the other widths from meters to grid cells.
+        transverse = "xyz".replace(self.axis, "")
+
+        def width(boundary, value, axis):
+            if boundary != "pml":
+                return 0
+            return self.grid._handle_distance(value or lam / 4, axis)
+
+        x_thickness_low = width(x_boundary_low, x_thickness_low, transverse[0])
+        x_thickness_high = width(x_boundary_high, x_thickness_high, transverse[0])
+        y_thickness_low = width(y_boundary_low, y_thickness_low, transverse[1])
+        y_thickness_high = width(y_boundary_high, y_thickness_high, transverse[1])
 
         P, matrices = ps.eigen_build(self.k, self.n, self.dx, self.dy,
                                      x_boundary_low=x_boundary_low, y_boundary_low=y_boundary_low,
@@ -179,84 +178,36 @@ class Solve:
         beta_in = 2. * np.pi * neff / self.lam
         self.beta, Ex_field, Ey_field = ps.solve.solve(P, beta_in, neigs=neigs)
 
-        flag_deleted = []
-        print("%i modes are found" % neigs)
-        print("neff=", self.beta * self.lam / (2 * np.pi))
-
-        # Discard dispersion modes 丢掉耗散模
-        for i in range(len(self.beta)):
-            # if abs(self.beta[i].imag * self.lam / (2 * bd.pi)) > 1e-5:
-            #     flag_deleted.append(i)
-            #     neigs -= 1
-            if abs(self.beta[i].real * self.lam / (2 * np.pi)) < self.grid.background_index or abs(
-                    self.beta[i].imag * self.lam / (2 * np.pi)) > 1e-5:
-                flag_deleted.append(i)
-                neigs -= 1
-
-        self.beta, Ex_field, Ey_field = np.delete(self.beta, flag_deleted), \
-            np.delete(Ex_field, flag_deleted, 0), \
-            np.delete(Ey_field, flag_deleted, 0)
-
-        print("%i dispersion modes have been discarded" % len(flag_deleted))
-
-        self.effective_index = self.beta * self.lam / (2 * np.pi)
+        del P
+        indices = self.beta * self.lam / (2 * np.pi)
+        guided = (np.abs(indices.real) >= self.grid.background_index) & (np.abs(indices.imag) <= 1e-5)
+        if not np.all(guided):
+            self.beta = self.beta[guided]
+            indices = indices[guided]
+            Ex_field = Ex_field[guided]
+            Ey_field = Ey_field[guided]
+        self.effective_index = indices
+        print(f"{neigs - len(indices)} dispersion modes have been discarded")
         print("neff=", self.effective_index)
 
-        # Now calculate the other fields
-        Hx = np.empty((neigs, Ex_field.shape[1]), dtype=complex)
-        Hy = np.empty((neigs, Ex_field.shape[1]), dtype=complex)
-        Hz = np.empty((neigs, Ex_field.shape[1]), dtype=complex)
+        names = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+        fields = {name: [] for name in names}
+        for beta, ex, ey in zip(self.beta, Ex_field, Ey_field):
+            ez, hx, hy, hz = ps.construct.extra_feilds(self.k, beta, ex, ey, matrices)
+            # Keep the original transverse-component exchange in the public
+            # field convention, with the longitudinal field on the solve axis.
+            if self.axis == "x":
+                components = (ex, ez, ey, hx, hz, hy)
+            elif self.axis == "y":
+                components = (ez, ex, ey, hz, hx, hy)
+            else:
+                components = (ey, ex, ez, hy, hx, hz)
+            for name, vector in zip(names, components):
+                fields[name].append(vector.reshape(self.x, self.y))
 
-        if self.axis == 'x':
-            Ex = np.empty((neigs, Ex_field.shape[1]), dtype=complex)
-
-            for i in range(neigs):
-                Ex[i], Hy[i], Hz[i], Hx[i] = ps.construct.extra_feilds(k0=self.k, beta=self.beta[i],
-                                                                       Ex=Ex_field[i], Ey=Ey_field[i],
-                                                                       matrices=matrices)
-            Ex = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Ex]
-            Ey = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Ex_field]
-            Ez = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Ey_field]
-
-
-        elif self.axis == 'y':
-
-            Ey = np.empty((neigs, Ex_field.shape[1]), dtype=complex)
-
-            for i in range(neigs):
-                Ey[i], Hx[i], Hz[i], Hy[i] = ps.construct.extra_feilds(k0=self.k, beta=self.beta[i],
-                                                                       Ex=Ex_field[i], Ey=Ey_field[i],
-                                                                       matrices=matrices)
-
-            Ey = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Ey]
-            Ex = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Ex_field]
-            Ez = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Ey_field]
-
-
-        elif self.axis == 'z':
-
-            Ez = np.empty((neigs, Ex_field.shape[1]), dtype=complex)
-
-            for i in range(neigs):
-                Ez[i], Hx[i], Hy[i], Hz[i] = ps.construct.extra_feilds(k0=self.k, beta=self.beta[i], Ex=Ex_field[i],
-                                                                       Ey=Ey_field[i], matrices=matrices)
-            # (self.x, self.y)
-            Ez = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Ez]
-            Ex = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Ex_field]
-            Ey = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Ey_field]
-
-        Hx = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Hx]
-        Hy = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Hy]
-        Hz = [np.reshape(E_vec, (self.x, self.y)) for E_vec in Hz]
-
-        dic = {"number_of_modes": neigs, "axis": self.axis, "grid_spacing_x": self.dx, "grid_spacing_y": self.dy,
-               "lam": lam,
-               "effective_index": self.effective_index, "Ex": Ey, "Ey": Ex, "Ez": Ez, "Hx": Hy, "Hy": Hx,
-               "Hz": Hz}
-
-        # 似乎原代码中Ex, Ey和Hx, Hy弄反了，所以我在这里调换了一下
-
-        return dic
+        return {"number_of_modes": len(indices), "axis": self.axis,
+                "grid_spacing_x": self.dx, "grid_spacing_y": self.dy,
+                "lam": lam, "effective_index": indices, **fields}
 
     @staticmethod
     def draw_mode(filepath,
