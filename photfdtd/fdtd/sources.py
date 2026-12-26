@@ -129,10 +129,14 @@ class PointSource:
         else:
             src = self.sim_amplitude * sin(2 * pi * q / self.period + self.phase_shift)
         self._Epol = 'xyz'.index(self.polarization)
-        # str.index(a)方法给出str中a的所在位置
-        # self.grid.E[self.x, self.y, self.z, self._Epol] += src
-        # 变成硬源试试
-        self.grid.E[self.x, self.y, self.z, self._Epol] = src
+        # Scalar CUDA assignment may stage a CPU tensor and synchronize.
+        # fill_ passes the same hard-source value as a kernel argument.
+        field = self.grid.E
+        if getattr(field, "is_cuda", False) and isinstance(src, (int, float)):
+            field[self.x, self.y, self.z, self._Epol].fill_(src)
+        else:
+            field[self.x, self.y, self.z, self._Epol] = src
+
     def update_H(self):
         """Add the source to the magnetic field"""
 
@@ -258,6 +262,24 @@ class LineSource:
     def _prepare_indices(self, coordinates):
         """Cache device indices and identify points that need ordered addition."""
         self._coordinates = coordinates
+        self._line_slice = None
+        if getattr(self.grid.E, "is_cuda", False):
+            # A straight, increasing line is a strided view. It needs neither
+            # device index arrays nor a gather/scatter pair at every step.
+            indices = []
+            for axis, extent in zip(coordinates, self.grid.shape):
+                if not axis or min(axis) < 0 or max(axis) >= extent:
+                    break
+                if all(value == axis[0] for value in axis):
+                    indices.append(axis[0])
+                elif all(value == axis[0] + offset for offset, value in enumerate(axis)):
+                    indices.append(slice(axis[0], axis[-1] + 1))
+                else:
+                    break
+            if len(indices) == 3 and sum(isinstance(i, slice) for i in indices) == 1:
+                self._line_slice = tuple(indices)
+                self._indices = None
+                return
         nx, ny, nz = self.grid.shape
         unique = {(x % nx, y % ny, z % nz) for x, y, z in zip(*coordinates)}
         if len(unique) == len(self.x):
@@ -366,7 +388,10 @@ class LineSource:
         coordinates = tuple(self.x), tuple(self.y), tuple(self.z)
         if getattr(self, "_coordinates", None) != coordinates:
             self._prepare_indices(coordinates)
-        if self._indices is not None:
+        if getattr(self, "_line_slice", None) is not None:
+            line = self.grid.E[self._line_slice + (self._Epol,)]
+            line += vect
+        elif self._indices is not None:
             self.grid.E[self._indices + (self._Epol,)] += vect
         else:
             # Advanced indexing would discard earlier values at repeated points.

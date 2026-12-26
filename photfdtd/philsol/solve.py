@@ -25,7 +25,16 @@ def _grid_order(shape):
         start = offset + left.size + right.size
         order[start:start + block.shape[1]] = block[middle]
 
-    visit(cells, 0)
+    # x uses unit stride across row boundaries. Reserve its seam and a
+    # central row for the final separator so the two interiors stay apart.
+    middle = shape[0] // 2
+    top, bottom = cells[:middle, 1:], cells[middle + 1:, 1:]
+    visit(top, 0)
+    visit(bottom, top.size)
+    pos = top.size + bottom.size
+    order[pos:pos + middle] = cells[:middle, 0]
+    order[pos + middle:count - shape[1]] = cells[middle + 1:, 0]
+    order[count - shape[1]:] = cells[middle]
     return np.column_stack((order, order + count)).ravel()
 
 
@@ -42,29 +51,54 @@ def _nested_inverse(shifted, shape):
     return linalg.LinearOperator(shifted.shape, matvec=apply, dtype=shifted.dtype)
 
 
+def _checked_pml_modes(P, sigma, initial, neigs):
+    """Prefer the diagonal pivot on sparse PML stencils, then verify P v = λ v."""
+    shifted = P.tocsc() - sigma * sps.eye(P.shape[0], dtype=P.dtype, format="csc")
+    factor = linalg.splu(shifted, permc_spec="MMD_AT_PLUS_A",
+                         diag_pivot_thresh=0.1, relax=4)
+    inverse = linalg.LinearOperator(P.shape, matvec=factor.solve, dtype=shifted.dtype)
+    del shifted
+    values, vectors = linalg.eigs(P, neigs, sigma=sigma, v0=initial, OPinv=inverse)
+    # Test the unshifted matrix, one mode at a time to bound temporary storage.
+    for value, vector in zip(values, vectors.T):
+        rhs = value * vector
+        error = np.linalg.norm(P @ vector - rhs)
+        scale = np.linalg.norm(rhs)
+        if not (np.isfinite(scale) and scale > 0 and error <= 1e-11 * scale):
+            return None
+    return values, vectors
+
+
 def solve(P, beta_trial, E_trial=None, neigs=1):
     """Return propagation constants and transverse fields nearest beta_trial."""
     sigma = complex(beta_trial) ** 2
     if sigma.imag == 0:
         sigma = sigma.real
 
-    inverse = None
-    # Geometric nested dissection reduces fill on stretched PML grids.
-    # Real dielectric planes typically have much less fill with MMD.
-    if hasattr(P, "_photfdtd_shape"):
-        shifted = P.tocsc() - sigma * sps.eye(P.shape[0], dtype=P.dtype, format="csc")
-        inverse = _nested_inverse(shifted, P._photfdtd_shape)
-        del shifted
-    elif sps.issparse(P) and P.dtype.kind == "f" and not np.iscomplexobj(sigma):
-        # Reorder the shifted operator by the pattern of A + A.T to reduce
-        # factor fill. The numerical solve still uses the nonsymmetric matrix.
-        shifted = P.tocsc() - sigma * sps.eye(P.shape[0], dtype=P.dtype, format="csc")
-        inverse_dtype = shifted.dtype
-        factor = linalg.splu(shifted, permc_spec="MMD_AT_PLUS_A")
-        del shifted
-        inverse = linalg.LinearOperator(P.shape, matvec=factor.solve, dtype=inverse_dtype)
+    modes = None
+    if getattr(P, "_photfdtd_sparse_coupling", False):
+        try:
+            modes = _checked_pml_modes(P, sigma, E_trial, neigs)
+        except (RuntimeError, np.linalg.LinAlgError):
+            # SuperLU singular pivot or ARPACK breakdown. Drop the failed
+            # factor before attempting the original full-pivot-threshold path.
+            pass
 
-    beta_squared, fields = linalg.eigs(P, neigs, sigma=sigma, v0=E_trial, OPinv=inverse)
+    if modes is None:
+        inverse = None
+        if hasattr(P, "_photfdtd_shape"):
+            shifted = P.tocsc() - sigma * sps.eye(P.shape[0], dtype=P.dtype, format="csc")
+            inverse = _nested_inverse(shifted, P._photfdtd_shape)
+            del shifted
+        elif sps.issparse(P) and P.dtype.kind == "f" and not np.iscomplexobj(sigma):
+            # Reorder only by the pattern of A + A.T, without symmetrizing A.
+            shifted = P.tocsc() - sigma * sps.eye(P.shape[0], dtype=P.dtype, format="csc")
+            factor = linalg.splu(shifted, permc_spec="MMD_AT_PLUS_A")
+            inverse = linalg.LinearOperator(P.shape, matvec=factor.solve, dtype=shifted.dtype)
+            del shifted
+        modes = linalg.eigs(P, neigs, sigma=sigma, v0=E_trial, OPinv=inverse)
+
+    beta_squared, fields = modes
     Ex, Ey = np.split(fields, 2)
     return np.sqrt(beta_squared), Ex.T, Ey.T
 

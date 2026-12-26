@@ -3,6 +3,7 @@
 import numpy as np
 
 from .backend import backend as bd
+from . import _cuda
 
 
 class MirrorDomain:
@@ -32,8 +33,16 @@ class MirrorDomain:
         sign = -self.signs[axis] if half_step else self.signs[axis]
         return end, sign
 
+    @property
+    def axis_modes(self):
+        """CUDA encoding of axis parity, full-domain staggering and PEC walls."""
+        return tuple(self.signs[axis] * (2 - self.full_shape[axis] % 2) if axis in self.signs
+                     else 3 if axis in self.pec else 0 for axis in range(3))
+
     def apply(self, field, electric):
         """Enforce outer PEC, then fill the center face after source injection."""
+        if _cuda.mirror(self, field, electric):
+            return
         for axis in self.pec:
             plane = field.swapaxes(axis, 0)
             for component in range(3):
@@ -74,8 +83,8 @@ class MirrorDomain:
             elif max(points) == self.shape[axis] - 1:
                 raise ValueError("Source lies on the outer PEC termination")
 
-    def sampling_plan(self, coordinates, electric, block):
-        """Map a detector's full-domain coordinate vectors once per component."""
+    def normalized_coordinates(self, coordinates, block=False):
+        """Validate and normalize negative indices in the full domain."""
         vectors = []
         for axis, axis_points in enumerate(coordinates):
             size = self.full_shape[axis]
@@ -88,7 +97,11 @@ class MirrorDomain:
                 dimensions[axis] = points.size
                 points = points.reshape(dimensions)
             vectors.append(points)
+        return vectors
 
+    def sampling_plan(self, coordinates, electric, block):
+        """Map a detector's full-domain coordinate vectors once per component."""
+        vectors = self.normalized_coordinates(coordinates, block)
         plan = []
         for component in range(3):
             indices, factors = [], []

@@ -66,15 +66,24 @@ def main():
     parser.add_argument("--checkout", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--pml", action="store_true")
     parser.add_argument("--fine", action="store_true", help="Use 10 nm spacing in both axes")
+    parser.add_argument("--strip-step-nm", type=int, choices=(10, 20),
+                        help="500 x 220 nm Si/SiO2 strip in a 3.5 x 2.22 um window")
     parser.add_argument("--asymmetric", action="store_true", help="Use x-low and y-high PML only")
     parser.add_argument("--lossy", action="store_true", help="Set core index to 3.48 + 1e-5j")
     parser.add_argument("--depth", type=int, help="Use a high-level 3D grid of this depth")
     parser.add_argument("--plot", action="store_true", help="Plot the 3D grid section before solving")
-    parser.add_argument("--shape", type=int, nargs=2, default=[96, 80], metavar=("NX", "NY"))
+    parser.add_argument("--shape", type=int, nargs=2, metavar=("NX", "NY"))
     reference = parser.add_mutually_exclusive_group()
     reference.add_argument("--save", type=Path)
     reference.add_argument("--compare", type=Path)
     args = parser.parse_args()
+    if args.strip_step_nm:
+        if args.shape or args.depth is not None or args.pml or args.fine or args.lossy or args.asymmetric:
+            parser.error("The strip benchmark fixes the geometry, materials and boundary conditions")
+        # Count cells, not the extra endpoint on each axis of the public mesh.
+        args.shape = [3500 // args.strip_step_nm, 2220 // args.strip_step_nm]
+    elif args.shape is None:
+        args.shape = [96, 80]
     nx, ny = args.shape
     if min(nx, ny) < 48:
         parser.error("Both dimensions must be at least 48 cells")
@@ -115,11 +124,17 @@ def main():
                 result["field_relative_l2"] = field_errors(expected["fields"], fields)
         print(json.dumps(result, allow_nan=False))
         return
-    dx, dy = (0.010, 0.010) if args.fine else (0.025, 0.022)
-    width, height = round(0.25 / dx), round(0.11 / dy)
-    index = np.full((nx, ny, 3), 1.44, dtype=complex if args.lossy else float)
-    core = 3.48 + 1e-5j if args.lossy else 3.48
-    index[nx // 2 - width:nx // 2 + width, ny // 2 - height:ny // 2 + height] = core
+    if args.strip_step_nm:
+        dx = dy = args.strip_step_nm / 1000
+        width, height = 500 // args.strip_step_nm, 220 // args.strip_step_nm
+        core, cladding = 3.476, 1.444
+    else:
+        dx, dy = (0.010, 0.010) if args.fine else (0.025, 0.022)
+        width, height = 2 * round(0.25 / dx), 2 * round(0.11 / dy)
+        core, cladding = (3.48 + 1e-5j if args.lossy else 3.48), 1.44
+    index = np.full((nx, ny, 3), cladding, dtype=complex if args.lossy else float)
+    x0, y0 = (nx - width) // 2, (ny - height) // 2
+    index[x0:x0 + width, y0:y0 + height] = core
     k0 = 2 * np.pi / 1.55
     boundaries = {}
     if args.pml or args.asymmetric:
@@ -134,7 +149,7 @@ def main():
     initial_peak = peak_rss()
     begin = perf_counter()
     operator, matrices = ps.eigen_build(
-        k0, index, dx, dy, background_index=1.44, **boundaries
+        k0, index, dx, dy, background_index=cladding, **boundaries
     )
     built = perf_counter()
     beta, ex, ey = ps.solve.solve(operator, k0 * 2.4, E_trial=initial, neigs=2)
@@ -165,6 +180,9 @@ def main():
         "neff": [[float(b.real), float(b.imag)] for b in beta / k0],
         "relative_residual": residual.tolist(),
     }
+    if args.strip_step_nm:
+        result.update(strip_step_nm=args.strip_step_nm, core_cells=[width, height],
+                      core_index=core, cladding_index=cladding)
     operators = {"P": operator, **matrices}
     if args.save:
         args.save.mkdir(parents=True, exist_ok=True)

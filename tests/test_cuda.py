@@ -17,6 +17,7 @@ if __name__ == "__main__":
 import photfdtd
 from photfdtd import fdtd
 from photfdtd.fdtd import _cuda
+from photfdtd.fdtd._symmetry import MirrorDomain
 
 try:
     import torch
@@ -54,7 +55,7 @@ class CudaRegression(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         for name in ("PHOTFDTD_CUDA", "PHOTFDTD_CUDA_MATERIALS", "PHOTFDTD_CUDA_GRAPH",
-                     "PHOTFDTD_CUDA_LAYOUT"):
+                     "PHOTFDTD_CUDA_LAYOUT", "PHOTFDTD_CUDA_MIRROR", "PHOTFDTD_CUDA_PML"):
             os.environ.pop(name, None)
         self.addCleanup(fdtd.set_backend, "numpy")
 
@@ -83,6 +84,41 @@ class CudaRegression(unittest.TestCase):
                     model.step()
                 self.assert_fields_equal(grid, reference)
 
+    def test_intersecting_mirror_planes_and_probes(self):
+        # Include even dimensions with a second staggered center plane, the
+        # minimum supported extent, odd dimensions and mixed PEC termination.
+        cases = [
+            ((4, 5, 6), {"x": 1, "y": -1, "z": 1}, ()),
+            ((7, 8, 9), {"x": -1, "y": 1, "z": -1}, ()),
+            ((10, 9, 1), {"x": -1}, ("y",)),
+            ((9, 6, 8), {"z": 1}, ("x", "y")),
+        ]
+        for precision in ("float32", "float64"):
+            fdtd.set_backend("torch.cuda." + precision)
+            for shape, signs, pec in cases:
+                with self.subTest(precision=precision, shape=shape):
+                    domain = MirrorDomain(shape, signs, pec)
+                    coordinates = (list(range(shape[0])), list(range(shape[1])), list(range(shape[2])))
+                    for electric in (True, False):
+                        field = torch.arange(np.prod(domain.shape) * 3, device="cuda",
+                                             dtype=fdtd.backend.float).reshape(*domain.shape, 3)
+                        if not electric:
+                            field = field.movedim(-1, 0).contiguous().movedim(0, -1)
+                        expected = field.clone()
+                        with patch.dict(os.environ, PHOTFDTD_CUDA_MIRROR="0"):
+                            domain.apply(expected, electric)
+                        self.assertTrue(_cuda.mirror(domain, field, electric))
+                        torch.testing.assert_close(field, expected, rtol=0, atol=0)
+                        for block in (True, False):
+                            points = coordinates if block else ([0, 2, -1], [1, -1, 0], [0, -1, 0])
+                            vectors = tuple(fdtd.backend.array(v, dtype=fdtd.backend.int)
+                                            for v in domain.normalized_coordinates(points))
+                            plan = domain.sampling_plan(points, electric, block)
+                            reference = domain.gather(expected, plan)
+                            result = _cuda.probe(domain, field, electric, vectors, reference.shape)
+                            self.assertIsNotNone(result)
+                            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
     def test_graph_invalidation_and_detectors(self):
         for precision in ("float32", "float64"):
             with self.subTest(precision=precision), tempfile.TemporaryDirectory() as temp:
@@ -100,10 +136,16 @@ class CudaRegression(unittest.TestCase):
                     with torch.cuda.stream(first if phase < 3 else second):
                         change_graph_inputs(grid, phase)
                         change_graph_inputs(dense, phase)
+                        if phase >= 2:
+                            os.environ["PHOTFDTD_CUDA_PML"] = "fused"
+                        else:
+                            os.environ.pop("PHOTFDTD_CUDA_PML", None)
                         grid.run(27, progress_bar=False)
                         for electric in (True, False):
-                            self.assertIsNotNone(_cuda._graphs[grid][electric][1])
-                        with patch.dict(os.environ, PHOTFDTD_CUDA_GRAPH="0"):
+                            signature, graph = _cuda._graphs[grid][electric]
+                            self.assertIsNotNone(graph)
+                            self.assertEqual(signature[-1], phase in (2, 3))
+                        with patch.dict(os.environ, PHOTFDTD_CUDA_GRAPH="0", PHOTFDTD_CUDA_PML="0"):
                             dense.run(27, progress_bar=False)
                         self.assert_fields_equal(grid, dense)
                 second.synchronize()

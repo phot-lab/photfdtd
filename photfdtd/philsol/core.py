@@ -86,8 +86,19 @@ def eigen_build(k0, n, dx, dy, x_boundary_low=None, y_boundary_low=None, x_thick
     xz = Ax @ epszi
     yz = Ay @ epszi
     Pxx = k2 * epsx + Cy @ Ay + xz @ Cx @ epsx
-    Pxy = xz @ Cy @ epsy - Cy @ Ax
-    Pyx = yz @ Cx @ epsx - Cx @ Ay
+    # NumPy 2 can keep scalar powers and reciprocals in half/single
+    # precision. Preserve the original products when epszi * epsz differs
+    # from unity by more than double-precision roundoff.
+    if np.asarray(n[0, 0, 2] ** 2).dtype in (np.float16, np.float32, np.complex64):
+        Pxy = xz @ Cy @ epsy - Cy @ Ax
+        Pyx = yz @ Cx @ epsx - Cx @ Ay
+    else:
+        # Form the material jump first. Uniform isotropic regions cancel
+        # exactly, leaving only the boundary commutator.
+        epsz = _permittivity(n[..., 2], dtype)
+        Pxy = xz @ (Cy @ epsy - epsz @ Cy) + (Ax @ Cy - Cy @ Ax)
+        Pyx = yz @ (Cx @ epsx - epsz @ Cx) + (Ay @ Cx - Cx @ Ay)
+        del epsz
     Pyy = k2 * epsy + Cx @ Ax + yz @ Cy @ epsy
     if has_pml:
         # Without PML both backward differences are polynomials in the
@@ -103,5 +114,8 @@ def eigen_build(k0, n, dx, dy, x_boundary_low=None, y_boundary_low=None, x_thick
     operator = sps.bmat([[Pxx, Pxy], [Pyx, Pyy]], format="csr")
     if has_pml:
         operator._photfdtd_shape = (ny, nx)
+        # Sparse mode coupling leaves a pair of nearly independent scalar
+        # stencils. Keep geometric separators for densely coupled systems.
+        operator._photfdtd_sparse_coupling = Pxy.nnz + Pyx.nnz <= nx * ny
     return operator, {"epsx": epsx, "epsy": epsy, "epszi": epszi,
                       "ux": Ax, "uy": Ay, "vx": Cx, "vy": Cy}

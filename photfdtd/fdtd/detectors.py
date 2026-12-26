@@ -18,6 +18,7 @@ from .typing_ import ListOrSlice, Tuple, List
 #     from .grid import Grid
 
 from .backend import backend as bd
+from . import _cuda
 from .constants import X, Y, Z, c
 from .conversions import simE_to_worldE, simH_to_worldH
 import h5py
@@ -41,20 +42,31 @@ class _FieldDetector:
         mirror = getattr(grid, "_symmetry", None)
         self._domain_shape = mirror.full_shape if mirror else grid.shape
         self.x, self.y, self.z = self._handle_slices(x, y, z)
-        self._prepare_indices()
-        if mirror and mirror.signs:
-            block = isinstance(self, BlockDetector)
-            self._plans = {
-                field: mirror.sampling_plan((self.x, self.y, self.z), field == "E", block)
-                for field in ("E", "H")
-            }
+        if mirror and mirror.signs and getattr(grid.E, "is_cuda", False):
+            vectors = mirror.normalized_coordinates((self.x, self.y, self.z))
+            self._mirror_indices = tuple(bd.array(v, dtype=bd.int) for v in vectors)
+            lengths = tuple(len(v) for v in vectors)
+            self._sample_shape = lengths + (3,) if isinstance(self, BlockDetector) else (lengths[0], 3)
+            self._indices = None
+        else:
+            self._prepare_indices()
+            if mirror and mirror.signs:
+                self._prepare_mirror_plans()
         if self.name is not None:
             setattr(grid, self.name, self)
         grid.detectors.append(self)
 
+    def _prepare_mirror_plans(self):
+        block = isinstance(self, BlockDetector)
+        self._plans = {
+            field: self.grid._symmetry.sampling_plan((self.x, self.y, self.z), field == "E", block)
+            for field in ("E", "H")
+        }
+
     def __init_h5file__(self):
         """Append consecutive runs; a reset clock begins a fresh recording."""
-        self._prepare_indices()
+        if not hasattr(self, "_mirror_indices"):
+            self._prepare_indices()
         target = os.path.join(self.grid.folder, str(self.name))
         continuing = self.grid.time_steps_passed and getattr(self, "_target", None) == target
         self._target = target
@@ -97,10 +109,17 @@ class _FieldDetector:
         if not hasattr(self, "_indices"):  # grids saved before index caching
             self._prepare_indices()
         data = getattr(self.grid, field)
-        if hasattr(self, "_plans"):
-            sample = self.grid._symmetry.gather(data, self._plans[field])
-        else:
-            sample = self._snapshot(data)
+        sample = None
+        if hasattr(self, "_mirror_indices"):
+            sample = _cuda.probe(self.grid._symmetry, data, field == "E",
+                                 self._mirror_indices, self._sample_shape)
+            if sample is None and not hasattr(self, "_plans"):
+                self._prepare_mirror_plans()
+        if sample is None:
+            if hasattr(self, "_plans"):
+                sample = self.grid._symmetry.gather(data, self._plans[field])
+            else:
+                sample = self._snapshot(data)
         history = getattr(self, field)
         history.append(sample)
         # Outside grid.run(), direct step() retains every snapshot in RAM.

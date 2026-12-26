@@ -28,6 +28,12 @@ coefficient triples. Reading grid.inverse_permittivity expands writable
 storage. Read grid.inverse_permittivity_region(index) for a compact slice.
 Set PHOTFDTD_CUDA_MATERIALS=0 before grid construction for dense storage.
 Pure PML half-steps use CUDA graphs. Set PHOTFDTD_CUDA_GRAPH=0 to disable.
+Fused PEC/mirror planes and mirrored line/block sampling run automatically.
+Set PHOTFDTD_CUDA_MIRROR=0 to compare with the PyTorch mirror operations.
+For large bandwidth-limited grids, PHOTFDTD_CUDA_PML=fused also applies
+the PML corrections inside the Yee kernel. The default launches each face
+separately. The fused option requires x/y/z, low-before-high face order,
+allowing omitted faces. Mixed periodic or reordered faces use separate launches.
 PHOTFDTD_CUDA_LAYOUT=soa selects experimental component-major CUDA fields
 for benchmarking. The public shape remains (Nx, Ny, Nz, 3), with noncontiguous
 strides in this mode. The standard interleaved layout is the default.
