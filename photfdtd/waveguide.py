@@ -47,7 +47,7 @@ class Waveguide:
         xlength, x, = grid._handle_unit([xlength, x], grid_spacing=grid._grid.grid_spacing_x)
         ylength, y, = grid._handle_unit([ylength, y], grid_spacing=grid._grid.grid_spacing_y)
         zlength, z, = grid._handle_unit([zlength, z], grid_spacing=grid._grid.grid_spacing_z)
-        width = grid._handle_unit([width], grid_spacing=grid._grid.grid_spacing)[0]
+        width = grid._handle_unit([width], grid_spacing=grid._grid.grid_spacing_x)[0]
         self.xlength = xlength
         self.ylength = ylength
         self.zlength = zlength
@@ -94,11 +94,14 @@ class Waveguide:
         # I don't know how to handle it right now, but this can be solved by setting the n a little larger (0.00001) than background n. - Tao Jia
 
         # the priority matrix of the waveguide
-        if hasattr(self, "permittivity"):
-            self.priority_matrix = (self.permittivity == self.refractive_index ** 2) * self.priority
         for obj in self._internal_objects:
             if hasattr(obj, "permittivity"):
-                obj.priority_matrix = (obj.permittivity == obj.refractive_index ** 2) * obj.priority
+                mask = getattr(obj, "_material_mask", None)
+                if mask is None:
+                    mask = obj.permittivity == obj.refractive_index ** 2
+                obj.priority_matrix = (mask * obj.priority)
+                if obj.priority_matrix.shape != obj.permittivity.shape:
+                    obj.priority_matrix = obj.priority_matrix * bd.ones(obj.permittivity.shape)
 
     def _set_objects(self):
         self._internal_objects = [self]
@@ -139,9 +142,47 @@ class Waveguide:
     #     self._rotate_(angle, center, angle_unit, "x")
     #     self._compute_priority()
     #
-    # def rotate_Y(self, angle: float = None, center: list = None, angle_unit: bool = True):
-    #     self._rotate_(angle, center, angle_unit, "y")
-    #     self._compute_priority()
+    def rotate_Y(self, angle, center=None, angle_unit=True):
+        """Rotate a primitive in its XZ plane, as used by the AWG constructors.
+
+        Angles follow the array convention (positive Z rotates towards -X).
+        Nearest-neighbour sampling preserves the assigned material values.
+        """
+        import math
+        import numpy as np
+        from scipy.ndimage import affine_transform
+
+        if len(self._internal_objects) != 1 or self._internal_objects[0] is not self:
+            raise ValueError("Rotate the component primitives individually")
+        degrees = angle if angle_unit else math.degrees(angle)
+        radians = math.radians(degrees)
+        cx, cz = self.x + self.xlength // 2, self.z + self.zlength // 2
+        px, _, pz = center if center is not None else (cx, self.y, cz)
+        spacing = np.array([getattr(self.grid._grid, "grid_spacing_"+a) for a in "xyz"])
+        dx, dz = (cx - px)*spacing[0], (cz - pz)*spacing[2]
+        self.x_center = round(px + (dx * math.cos(radians) - dz * math.sin(radians))/spacing[0])
+        self.z_center = round(pz + (dz * math.cos(radians) + dx * math.sin(radians))/spacing[2])
+        values = self.permittivity
+        data = values if isinstance(values, np.ndarray) else values.detach().cpu().numpy()
+        c, s = math.cos(radians), math.sin(radians)
+        rotation = np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]])
+        size = np.ceil((abs(rotation) @ (data.shape*spacing))/spacing - 1e-10).astype(int)
+        pullback = rotation.T * spacing[None, :] / spacing[:, None]
+        offset = (np.asarray(data.shape)-1)/2 - pullback @ ((size-1)/2)
+        def resample(volume, outside):
+            return affine_transform(volume, pullback, offset=offset, output_shape=tuple(size),
+                                    order=0, mode="grid-constant", cval=outside, prefilter=False)
+        rotated = resample(data, self.background_index**2)
+        if hasattr(self, "_material_mask"):
+            mask = self._material_mask
+            raw = mask if isinstance(mask, np.ndarray) else mask.detach().cpu().numpy()
+            transformed = resample(np.broadcast_to(raw, data.shape), False)
+            self._material_mask = transformed if isinstance(mask, np.ndarray) else mask.new_tensor(transformed)
+        self.permittivity = rotated if isinstance(values, np.ndarray) else values.new_tensor(rotated)
+        self.xlength, self.ylength, self.zlength = rotated.shape
+        self.x = self.x_center - self.xlength // 2
+        self.z = self.z_center - self.zlength // 2
+        self._compute_priority()
     #
     # def rotate_Z(self, angle: float = None, center: list = None, angle_unit: bool = True):
     #     self._rotate_(angle, center, angle_unit, "z")

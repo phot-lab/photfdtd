@@ -44,6 +44,12 @@ class TFF(Waveguide):
         @param grid: photfdtd.Grid object, the grid to which the waveguide belongs.
         @param priority: the priority of the waveguide( high index indicates high priority).
         """
+        if axis not in ("x", "y", "z") or layers < 1 or int(layers) != layers:
+            raise ValueError("Invalid axis or layer count")
+        layers = int(layers)
+        dl, dh = grid._handle_unit([dl, dh], getattr(grid._grid, "grid_spacing_"+axis))
+        if min(dl, dh) < 1:
+            raise ValueError("Each layer must span at least one cell")
         xlength, x = grid._handle_unit([xlength, x], grid_spacing=grid._grid.grid_spacing_x)
         ylength, y = grid._handle_unit([ylength, y], grid_spacing=grid._grid.grid_spacing_y)
         zlength, z = grid._handle_unit([zlength, z], grid_spacing=grid._grid.grid_spacing_z)
@@ -65,7 +71,6 @@ class TFF(Waveguide):
 
         # xlength_l, ylength_l, zlength_l = int(xlength_l), int(ylength_l), int(zlength_l)
         if axis == "z":
-            dl, dh = grid._handle_unit([dl, dh],grid_spacing=grid._grid.grid_spacing_z)
             z = self._calculate_position(z, layers, dl, dh)
             for i in range(layers):
                 if i % 2 == 0:
@@ -73,7 +78,6 @@ class TFF(Waveguide):
                 else:
                     zlength_l[i] = dl
         elif axis == "x":
-            dl, dh = grid._handle_unit([dl, dh], grid_spacing=grid._grid.grid_spacing_x)
             x = self._calculate_position(x, layers, dl, dh)
             for i in range(layers):
                 if i % 2 == 0:
@@ -81,7 +85,6 @@ class TFF(Waveguide):
                 else:
                     xlength_l[i] = dl
         elif axis == "y":
-            dl, dh = grid._handle_unit([dl, dh], grid_spacing=grid._grid.grid_spacing_y)
             y = self._calculate_position(y, layers, dl, dh)
             for i in range(layers):
                 if i % 2 == 0:

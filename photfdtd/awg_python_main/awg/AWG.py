@@ -1,9 +1,9 @@
 from .core import *
 from .material import *
-from .material.material import Material
-from .field import Field
-from .waveguide import Waveguide
-from .aperture import Aperture
+from .material.Material import Material
+from .Field import Field
+from .Waveguide import Waveguide
+from .Aperture import Aperture
 import types
 from numpy.random import randn
 from tabulate import tabulate
@@ -59,6 +59,7 @@ class AWG:
         '_h',         # waveguide core height
         '_t',         # waveguide slab thickness (for rib waveguides) (def. 0)
         '_N',         # number of arrayed waveguides
+        '_dl',        # optional physical length increment in um
         '_m',         # diffraction order
         '_R',         # grating radius of carvature (focal length)
         '_d',         # array aperture spacing
@@ -83,6 +84,8 @@ class AWG:
     def __init__(self,**kwargs):
         _in = kwargs.keys()
 
+        if "dl" in _in:
+            self.dl = kwargs["dl"]
         if "lambda_c" in _in:
             if type(kwargs["lambda_c"]) in [float, int] and kwargs["lambda_c"] > 0:
                 self._lambda_c = kwargs["lambda_c"]
@@ -94,7 +97,7 @@ class AWG:
         if "clad" in _in:
             if type(kwargs["clad"]) in [types.FunctionType, float, int]:
                 self._clad = Material(kwargs["clad"])
-            elif (str(type(kwargs["clad"])) == "<class 'awg.material.Material.Material'>"):
+            elif (isinstance(kwargs["clad"], Material)):
                 self._clad = kwargs["clad"]
             elif type(kwargs["clad"]) == list:
                 self._clad = Material(list_to_array(kwargs["clad"]))
@@ -108,7 +111,7 @@ class AWG:
         if "core" in _in:
             if type(kwargs["core"]) in [types.FunctionType, float, int]:
                 self._core = Material(kwargs["core"])
-            elif (str(type(kwargs["core"])) == "<class 'awg.material.Material.Material'>"):
+            elif (isinstance(kwargs["core"], Material)):
                 self._core = kwargs["core"]
             elif type(kwargs["core"]) == list:
                 self._core = Material(list_to_array(kwargs["core"]))
@@ -122,7 +125,7 @@ class AWG:
         if "subs" in _in:
             if type(kwargs["subs"]) in [types.FunctionType, float, int]:
                 self._subs = Material(kwargs["subs"])
-            elif (str(type(kwargs["subs"])) == "<class 'awg.material.Material.Material'>"):
+            elif (isinstance(kwargs["subs"], Material)):
                 self._subs = kwargs["subs"]
             elif type(kwargs["subs"]) == list:
                 self._subs = Material(list_to_array(kwargs["subs"]))
@@ -303,7 +306,7 @@ class AWG:
             else:
                  raise ValueError("The channel spacing must be a positive float or integer.")
         else:
-             self._channel_spacing = 0.4  # 设定默认信道间隔，例如 0.4 nm
+             self._channel_spacing = 0.0004  # 0.4 nm in um
 
         if "type" in _in:
             if kwargs["type"] in ["DEMUX", "MUX"]:
@@ -426,7 +429,7 @@ class AWG:
     
     @clad.setter
     def clad(self,clad):
-        if (type(clad) == types.FunctionType) or (str(type(clad)) == "<class 'material.Material.Material'>") or (type(clad) == float) or (type(clad) == int):
+        if (type(clad) == types.FunctionType) or (isinstance(clad, Material)) or (type(clad) == float) or (type(clad) == int):
             self._clad = clad
         else:
             raise ValueError("The cladding must be a material or a float representing its refractive index.")
@@ -437,7 +440,7 @@ class AWG:
     
     @core.setter
     def core(self,core):
-        if (type(core) == types.FunctionType) or (str(type(core)) == "<class 'material.Material.Material'>") or (type(core) == float) or (type(core) == int):
+        if (type(core) == types.FunctionType) or (isinstance(core, Material)) or (type(core) == float) or (type(core) == int):
             self._core = core
         else:
             raise ValueError("The core must be a material or a float representing its refractive index.")
@@ -466,7 +469,7 @@ class AWG:
     
     @clad.setter
     def subs(self,subs):
-        if (type(subs) == types.FunctionType) or (str(type(subs)) == "<class 'material.Material.Material'>") or (type(subs) == float) or (type(subs) == int):
+        if (type(subs) == types.FunctionType) or (isinstance(subs, Material)) or (type(subs) == float) or (type(subs) == int):
             self._subs = subs
         else:
             raise ValueError("The substrate must be a material or a float representing its refractive index.")
@@ -565,7 +568,7 @@ class AWG:
 
     @L0.setter
     def L0(self,L0):
-        if ((type(L0) == float) or (type(L0) == int) and (L0 >=0)):
+        if isinstance(L0, numbers.Real) and np.isfinite(L0) and L0 >= 0:
             self._L0 = L0
         else:
             raise ValueError("The minimum lenght offset 'L0' [um] must be a non-negative float or integer")
@@ -697,6 +700,8 @@ class AWG:
 
     @property
     def dl(self):
+        if hasattr(self, "_dl"):
+            return self._dl
         return self._m*self._lambda_c/self.nc
 
     @dl.setter
@@ -760,10 +765,10 @@ def iw(model, lmbda, _input = 0, u = np.array([]),**kwargs):
     # 获取采样点数，默认为100
     points = kwargs["points"] if "points" in _in else 100
     #计算输入波导的中心位置
-    x_center = (_input - (model.Ni - 1) / 2) * model.di  # 计算波导中心位置，使其对称分布，左边为-，右边为+
-    print(" x_center:", x_center)
+    x_center = getattr(model, "li", 0.) + (_input - (model.Ni - 1) / 2) * model.di  # 计算波导中心位置，使其对称分布，左边为-，右边为+
 
-    if str(type(u)) == "<class 'awg.Field.Field'>":# 判断u的类型，如果u是Field对象，直接赋值给F
+
+    if isinstance(u, Field):# 判断u的类型，如果u是Field对象，直接赋值给F
         F = u
     elif len(u) == 0:# 如果u为空数组，则生成一个默认的输入场
         x = np.linspace(-1/2, 1/2, points) * max(model.di, model.wi) *(model.Ni +4)  # 生成x坐标范围
@@ -772,9 +777,35 @@ def iw(model, lmbda, _input = 0, u = np.array([]),**kwargs):
         raise ValueError("Data provided for the input field must be a two column matrix of coordinate, value pairs.")
     else:# 如果u是一个合适的数组，则将其转换为Field对象
         n,m = u.shape
-        F = Field.Field(u[:,0],u[:,1])
+        F = Field(np.real(u[:,0]),u[:,1])
 
     return F.normalize()# 返回归一化后的场分布
+
+def _scalar_field(field):
+    """Preserve scalar input power when reducing a transverse mode to Ex."""
+    power = field.power()
+    norm = trapezoid(abs(field.Ex)**2, field.x)
+    if not np.isfinite([power, norm]).all() or power < 0 or (power and not norm):
+        raise ValueError("The scalar AWG model needs a forward Ex mode")
+    return field.Ex*np.sqrt(power/norm) if norm else np.zeros_like(field.Ex)
+
+
+def _aperture(mode, x, center, pitch):
+    # Evaluate at a centred coordinate grid, clip to the nonoverlapping
+    # aperture, and project onto one complex mode per arm.
+    v = np.interp(x, mode.x, mode.Ex, left=0, right=0)
+    # A point exactly on the common edge is an endpoint of both
+    # trapezoid rules, with half weight on each aperture. Split the
+    # quadrature, not the field norm, to avoid assigning the centre
+    # of an even arm array arbitrarily to its right half.
+    tol = 16*np.finfo(float).eps*max(abs(x).max(), abs(center), pitch)
+    edge = abs(x-center)-.5*pitch
+    weights = np.where(abs(edge)<=tol, .5, (edge<0).astype(float))
+    norm = trapezoid(weights*abs(v)**2, x)
+    if not norm:
+        return np.zeros_like(v)
+    return weights*v/np.sqrt(norm)
+
 
 def fpr1(model,lmbda,F0,**kwargs):
     """
@@ -798,11 +829,11 @@ def fpr1(model,lmbda,F0,**kwargs):
     _input = kwargs["Input"] if "Input" in _in else 0# 如果有"Input"，则使用，否则默认为0
     points = kwargs["points"] if "points" in _in else 250 # 如果有"points"，则使用，否则默认为250
     xi = F0.x# 输入场的横坐标（即iw里面的生成的x)
-    ui = F0.Ex # 输入场的电场分量Ex
+    ui = _scalar_field(F0) # 输入场的电场分量Ex
 
 
     ns = model.getSlabWaveguide().index(lmbda,1)[0]# 获取平板波导的有效折射率
-    print("ns:",ns)
+
     # 如果没有提供x，则生成默认的空间范围
     if len(x) == 0:
         sf = np.linspace(-1/2,1/2,points)*(model.N+4)*model.d# 自由传播区的空间范围
@@ -825,7 +856,7 @@ def fpr1(model,lmbda,F0,**kwargs):
     zf = model.defocus + R*np.cos(a)# 计算sf该点在z方向的位置
     uf = diffract(lmbda,ns,up,xp,xf,zf)[0]# 计算衍射后的场uf,lmbda/ns:波导里面传输的波长
 
-    return Field(sf,uf).normalize(F0.power())# 返回归一化后的场
+    return Field(sf,uf)# 返回归一化后的场
 
 def aw(model,lmbda,F0,output_dir=None,**kwargs):
     """
@@ -856,49 +887,32 @@ def aw(model,lmbda,F0,output_dir=None,**kwargs):
     InsertionLoss = kwargs["InsertionLoss"] if "InsertionLoss" in _in else 0
     PropagationLoss = kwargs["PropagationLoss"] if "PropagationLoss" in _in else 0
     # 获取输入电场的基本信息
-    x0 = F0.x# 输入电场的位置(即是fpr1光栅圆上的点)
-    u0 = F0.Ex# 输入电场的 Ex 分量
-    P0 = F0.power()# 输入电场的功率
-    # 计算波数 k0 和波导折射率 nc
-    k0 = 2*np.pi/lmbda
-    print("lmbda:",lmbda)
-    nc = model.getArrayWaveguide().index(lmbda,1)[0]
-    print("nc:",nc)
-    dl=model.m*model.lambda_c/nc
-    print("dl:",dl)
-    # # 生成随机的相位误差
-    pnoise = randn(1,model.N)[0]*np.sqrt(PhaseErrorVar)
-    # 计算插入损耗
-    iloss = 10**(-abs(InsertionLoss)/10)
-    # 初始化输出电场 Ex
-    Ex = np.zeros(len(F0.E))
-    # 遍历每个波导
+    x0 = F0.x
+    u0 = _scalar_field(F0)
+    guide = model.getArrayWaveguide()
+    nc = guide.index(lmbda, 1)[0]
+    dl = model.dl if hasattr(model, "dl") else model.m*model.lambda_c/guide.index(model.lambda_c, 1)[0]
+    if min(PhaseErrorVar, InsertionLoss, PropagationLoss, model.L0, dl) < 0:
+        raise ValueError("Losses, phase variance and physical lengths must be nonnegative")
+    noise = kwargs.get("PhaseErrors")
+    if noise is None:
+        noise = np.random.normal(0, np.sqrt(PhaseErrorVar), model.N)
+    if np.shape(noise) != (model.N,):
+        raise ValueError("Expected one phase error per physical arm")
+    Ex = np.zeros_like(x0, dtype=complex)
+    local = x0 - (x0[0]+x0[-1])/2
+    aperture = model.getArrayAperture()
     for i in range(model.N):
-        j = i - (model.N - 1) // 2#最中间阵列波导编号为0，左边为-，右边为+
-        xc = j *model.d# 计算第j个阵列波导相对中心的偏移量
-        # 获取波导模式，并进行归一化处理
-        Fk =  model.getArrayAperture().mode(lmbda,model.lambda_c,x = x0+xc, ModeType = ModeType).normalize()#调用 .normalize() 方法对计算出的模式进行归一化,x0-xc每条阵列波导的中心位置
-        # 将模式与矩形函数结合，得到每个波导的电场,x0+xc的绝对值小于d/2为1，其他为0
-        center = (np.min(x0 + xc) + np.max(x0 + xc)) / 2  # 计算各阵列波导高斯分布场中心点
-        Ek = Fk.Ex * rect(((x0 + xc) - center) / model.d)
-        # 归一化电场
-        Ek = pnorm(Fk.x,Ek)
-        Ek_interp = np.interp(x0, Fk.x, Ek)  # 线性插值,把Ek的x范围统一到x0范围
-        # 计算重叠积分
-        t1 = overlap(x0, Ek_interp,u0)
-        # 计算波导的传播距离 L 和相位
-        L = j *dl+model.L0
-        phase = k0*nc*L+pnoise[j]
-        print("phase:",phase)
-        ploss = 10**(-abs(PropagationLoss*L*1e-4)/10)
-        t = t1*ploss*iloss**2
-        # 计算传播后的电场
-        Efield = P0 * t * Ek_interp * np.exp(-1j * (phase + np.angle(u0)))#加上输入电场的相位
-        # 累加电场
-        Ex = Ex + Efield
-
-
-    return Field(x0,Ex)# 返回最终的电场
+        xc = (i - (model.N-1)/2)*model.d
+        mode = aperture.mode(lmbda, model.lambda_c, x=local+xc, ModeType=ModeType)
+        Ek = _aperture(mode, x0, xc, model.d)
+        coefficient = trapezoid(Ek.conj()*u0, x0)
+        length = model.L0 + i*dl  # shortest arm first, in um
+        phase = 2*np.pi*nc*length/lmbda + noise[i]
+        # Overall device insertion loss (dB) plus propagation loss (dB/cm).
+        attenuation = 10**(-(InsertionLoss+PropagationLoss*length*1e-4)/20)
+        Ex += coefficient * attenuation * np.exp(-1j*phase) * Ek
+    return Field(x0, Ex)
 
 
 def fpr2(model,lmbda,F0,**kwargs):
@@ -923,7 +937,7 @@ def fpr2(model,lmbda,F0,**kwargs):
     points = kwargs["points"] if "points" in _in else 250
     # 获取输入电场的基本信息
     x0 = F0.x# 输入电场的位置
-    u0 = F0.Ex# 输入电场的电场分量Ex
+    u0 = _scalar_field(F0)
     # 获取平板波导的折射率
     ns = model.getSlabWaveguide().index(lmbda,1)[0]
     R = model.R# 光栅圆的半径
@@ -943,7 +957,7 @@ def fpr2(model,lmbda,F0,**kwargs):
     xf = r*np.sin(a)#sf对应直线上的坐标xf
     zf = (model.defocus+R-r)+r*np.cos(a)#在z方向传播的距离
     uf = diffract(lmbda,ns,up,xp,xf,zf)[0]# 计算衍射后的电场,用 [0] 是为了取出 uf
-    return Field(sf,uf).normalize(F0.power())# 返回传播后的电场，并归一化功率
+    return Field(sf,uf)# 返回传播后的电场，并归一化功率
 
 
 def ow(model,lmbda,F0,**kwargs):
@@ -968,26 +982,15 @@ def ow(model,lmbda,F0,**kwargs):
         raise ValueError(f"Wrong mode type {ModeType}.")
     # 获取输入场的坐标和电场分量
     x0 = F0.x
-    u0 = F0.Ex
-    P0 = F0.power() # 获取输入场的功率
-    # 初始化功率传输数组，存储每个输出波导的耦合传输值
-    T = np.zeros(model.No, dtype = complex)
-    # 遍历每个输出波导计算耦合效率
+    u0 = _scalar_field(F0)
+    T = np.zeros(model.No)
+    aperture = model.getOutputAperture()
+    local = x0-(x0[0]+x0[-1])/2
     for i in range(model.No):
-        # 计算每个输出波导的中心位置
-        xc = model.lo +(i-(model.No-1)/2)*max(model.do,model.wo)
-        # 获取当前输出波导的模式场分布
-        Fk = model.getOutputAperture().mode(lmbda,model.lambda_c,x = x0+xc, ModeType = ModeType)#x0-xc把采样点的参考系从某个全局坐标系转换到以波导为中心的局部坐标系。
-        Ek = Fk.Ex#由于采样点的问题，采样点位置与中心点距离较大，所以就没有rect，要不然rect容易出错
-
-        # 将输出电场 Ek 插值到输入场的 x0 上，确保坐标一致
-        Ek_interp = np.interp(x0, Fk.x, np.real(Ek)) + 1j * np.interp(x0, Fk.x, np.imag(Ek))
-         # 归一化电场
-        Ek_interp = pnorm(x0, Ek_interp)
-        # 计算当前输出波导的传输功率
-        T[i] =  P0 *overlap(x0, Ek_interp, u0)**2
-        # 输出每个输出波导的索引和其对应的功率传输值
-        print(f"Output Waveguide {i}, Power Transmission: {abs(T[i]):.4f}")
-
-    return abs(T)# 返回每个输出波导的功率传输值的绝对值和输出波导编号
+        pitch = max(model.do,model.wo)
+        xc = model.lo + (i-(model.No-1)/2)*pitch
+        mode = aperture.mode(lmbda, model.lambda_c, x=local+xc, ModeType=ModeType)
+        Ek = _aperture(mode, x0, xc, pitch)
+        T[i] = abs(trapezoid(Ek.conj()*u0, x0))**2
+    return T
 

@@ -1,8 +1,8 @@
 from .core import *
 from .material import *
-from .material.material import Material
+from .material.Material import Material
 from .material import dispersion
-from .field import Field
+from .Field import Field
 from tabulate import tabulate
 import types
 import numpy as np
@@ -44,7 +44,7 @@ class Waveguide:
         if "clad" in _in:
             clad_val = kwargs["clad"]
             if isinstance(clad_val, (types.FunctionType, float, int)):
-                self._clad = clad_val  # 数值或函数直接保存
+                self._clad = Material(clad_val)
             elif isinstance(clad_val, Material):
                 self._clad = clad_val
             elif isinstance(clad_val, list):
@@ -59,7 +59,7 @@ class Waveguide:
         if "core" in _in:
             core_val = kwargs["core"]
             if isinstance(core_val, (types.FunctionType, float, int)):
-                self._core = core_val
+                self._core = Material(core_val)
             elif isinstance(core_val, Material):
                 self._core = core_val
             elif isinstance(core_val, list):
@@ -74,7 +74,7 @@ class Waveguide:
         if "subs" in _in:
             subs_val = kwargs["subs"]
             if isinstance(subs_val, (types.FunctionType, float, int)):
-                self._subs = subs_val
+                self._subs = Material(subs_val)
             elif isinstance(subs_val, Material):
                 self._subs = subs_val
             elif isinstance(subs_val, list):
@@ -120,24 +120,24 @@ class Waveguide:
         modes - Number of modes to consider考虑的模式数量np.inf 表示考虑无限多个模式。
         T     - Température of the material [K] (optional)(def.295)
         """
-        # n1 = self.core.index(lmbda)#调用上面init，上面是Material 类的实例
-        # n2 = self.clad.index(lmbda)
-        # n3 = self.subs.index(lmbda)
+        # n1 = self.core.index(lmbda, T=T)#调用上面init，上面是Material 类的实例
+        # n2 = self.clad.index(lmbda, T=T)
+        # n3 = self.subs.index(lmbda, T=T)
         # return wgindex(lmbda,self.w, self.h,self.t,n2,n1,n3, Modes =  modes)
         # 判断core, clad, subs是否为数值，如果是数值，直接赋值
         if isinstance(self.core, (float, int)):
             n1 = self.core
         else:
-            n1 = self.core.index(lmbda)
+            n1 = self.core.index(lmbda, T=T)
         if isinstance(self.clad, (float, int)):
             n2 = self.clad
         else:
-            n2 = self.clad.index(lmbda)
+            n2 = self.clad.index(lmbda, T=T)
 
         if isinstance(self.subs, (float, int)):
             n3 = self.subs
         else:
-            n3 = self.subs.index(lmbda)
+            n3 = self.subs.index(lmbda, T=T)
 
         return wgindex(lmbda, self.w, self.h, self.t, n2,n1, n3, Modes=modes)
 
@@ -164,11 +164,11 @@ class Waveguide:
         T     - Temperature of the material [K] (optional)(def.295)
 
         """
-        n0 = self.index(lmbda,T)
-        n1 = self.index(lmbda-0.1,T)
-        n2 = self.index(lmbda+0.1,T)
-
-        return n0 -lmbda*(n2-n1)/2
+        h = 1e-5*lmbda
+        n, lo, hi = [np.asarray(self.index(w, T=T)) for w in (lmbda, lmbda-h, lmbda+h)]
+        if len(n) != len(lo) or len(n) != len(hi):
+            raise ValueError("Group index undefined at mode cutoff")
+        return n - lmbda*(hi-lo)/(2*h)
 
     def groupDispersion(self,lmbda1,lmbda2, point = 100):
         """
@@ -210,26 +210,26 @@ class Waveguide:
         # 获取采样点数（如果提供）
         points = kwargs["points"] if "points" in _in else 100
         # 计算材料折射率(原代码）
-        # n1 = self.core.index(lmbda)
-        # n2 = self.clad.index(lmbda)
-        # n3 = self.subs.index(lmbda)
+        # n1 = self.core.index(lmbda, T=T)
+        # n2 = self.clad.index(lmbda, T=T)
+        # n3 = self.subs.index(lmbda, T=T)
         # 处理核心材料的折射率 n1
         if isinstance(self._core, (int, float)):  # 如果 core 是数值
            n1 = self._core  # 直接使用这个数值作为 n1
         else:
-           n1 = self._core.index(lambda_c)  # 否则，调用 index 方法计算折射率
+           n1 = self._core.index(lmbda)  # 否则，调用 index 方法计算折射率
 
         # 处理包层材料的折射率 n2
         if isinstance(self._clad, (int, float)):  # 如果 clad 是数值
            n2 = self._clad  # 直接使用这个数值作为 n2
         else:
-           n2 = self._clad.index(lambda_c)  # 否则，调用 index 方法计算折射率
+           n2 = self._clad.index(lmbda)  # 否则，调用 index 方法计算折射率
 
         # 处理衬底材料的折射率 n3
         if isinstance(self._subs, (int, float)):  # 如果 subs 是数值
            n3 = self._subs  # 直接使用这个数值作为 n3
         else:
-           n3 = self._subs.index(lambda_c)  # 否则，调用 index 方法计算折射率#修改，把 self._subs.index(lambda)改成 self._subs.index(lambda_c)
+           n3 = self._subs.index(lmbda)  # 否则，调用 index 方法计算折射率#修改，把 self._subs.index(lambda)改成 self._subs.index(lmbda)
         # 如果没有提供x轴坐标，则在x轴范围内生成等间距的采样点
         if len(x) == 0:
             x = np.linspace(XLimits[0],XLimits[1],points)
@@ -244,11 +244,10 @@ class Waveguide:
         elif ModeType == "rect":
             n = (n1+n2)/2
             n0 = 120*np.pi
-            E = 1/(self._w**(1/4))*rect(x/self._w)
-            H = n/n0 * 1/(self._w**(1/4))*rect(x/self._w)
-
+            E = rect((x-(x[0]+x[-1])/2)/self._w)/np.sqrt(self._w)
+            return Field(x, E, E*n/n0)
         elif ModeType == "solve":
-            E,H, _, _ = wgmode(lmbda,self._w,self._h,self._t,n2,n1,n3,x = x)
+            E,H, _, _ = wgmode(lmbda,self._w,self._h,self._t,n2,n1,n3,x = x-(x[0]+x[-1])/2)
             return Field(x,E,H)
         else:
             raise ValueError("Unknow mode type")
@@ -304,8 +303,8 @@ class Waveguide:
 
     @clad.setter
     def clad(self,clad):
-        if (type(clad) == types.FunctionType) or (str(type(clad)) == "<class 'material.material.Material'>") or (type(clad) == float) or (type(clad) == int):
-            self._clad = Material(clad)
+        if (type(clad) == types.FunctionType) or (isinstance(clad, Material)) or (type(clad) == float) or (type(clad) == int):
+            self._clad = clad if isinstance(clad, Material) else Material(clad)
         elif type(clad) == list:
             self._clad = Material(list_to_array(clad))
         else:
@@ -317,8 +316,8 @@ class Waveguide:
 
     @core.setter
     def core(self,core):
-        if (type(core) == types.FunctionType) or (str(type(core)) == "<class 'material.material.Material'>") or (type(core) == float) or (type(core) == int):
-            self._core = Material(core)
+        if (type(core) == types.FunctionType) or (isinstance(core, Material)) or (type(core) == float) or (type(core) == int):
+            self._core = core if isinstance(core, Material) else Material(core)
         elif type(core) == list:
             self._core = Material(list_to_array(core))
         else:
@@ -330,7 +329,7 @@ class Waveguide:
 
     @subs.setter
     def subs(self,subs):
-        if (type(subs) == types.FunctionType) or (str(type(subs)) == "<class 'material.material.Material'>") or (type(subs) == float) or (type(subs) == int):
+        if (type(subs) == types.FunctionType) or (isinstance(subs, Material)) or (type(subs) == float) or (type(subs) == int):
             self._subs = subs
         elif type(subs) == list:
                 self._subs = Material(list_to_array(subs))

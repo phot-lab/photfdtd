@@ -14,9 +14,10 @@ class Material:
     def __init__(self, model):
         if type(model) == list:  # If input is a list type, convert it to array,处理列表输入,列表转numpy数组
             model = list_to_array(model)
-        if (str(type(model)) == "<class 'awg.material.material.Material'>"):  # If input is another Material object, copy its type and model处理材料对象输入
+        if isinstance(model, Material):  # If input is another Material object, copy its type and model处理材料对象输入
             self.type = model.type
             self.model = model.model
+            return
 
         if type(model) == str:  # If input is string type, check if it belongs to predefined types, otherwise build as list,处理字符串输入
             model_lower = model.lower()
@@ -30,8 +31,8 @@ class Material:
                 model = Ge
             elif model_lower == "air":
                 model = Air
-            elif model not in "awg.material.material.Material":
-                model = ["awg.material", model]
+            else:
+                raise ValueError(f"Unknown material {model!r}")
 
         if type(model) == types.FunctionType:  # If input is function type, save it as model处理函数输入
             try:
@@ -78,7 +79,7 @@ class Material:
             wavelength = self.model[:, 0]
             index = self.model[:, 1]
             n = Akima1DInterpolator(wavelength, index).__call__(lmbda, nu=0, extrapolate=True)  # Produce the Akima interpolation and extrapolation for unknown data of the lookup table
-        return n
+        return np.asarray(n).item() if np.ndim(lmbda) == 0 and np.size(n) == 1 else n
 
     def dispersion(self, lmbda1, lmbda2, point=100):
         """
@@ -100,10 +101,10 @@ class Material:
         T     - Temperature of the material [K] (optional, default=295)
         """
         n0 = self.index(lmbda, T)
-        n1 = self.index(lmbda-0.1, T)
-        n2 = self.index(lmbda+0.1, T)
+        n1 = self.index(lmbda-1e-5*lmbda, T)
+        n2 = self.index(lmbda+1e-5*lmbda, T)
 
-        return n0 - lmbda*(n2-n1)/0.2
+        return n0 - (n2-n1)/2e-5
 
     def groupDispersion(self, lmbda1, lmbda2, **kwargs):
         """

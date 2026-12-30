@@ -23,6 +23,7 @@ class Subregion:
     cell_size: float
     region_start: float
     region_end: float
+    growth: float = 1.25
 
 
 class Grid:
@@ -35,11 +36,12 @@ class Grid:
             subregions: list = None,
             permittivity=1.0, permeability=1.0,
             courant_number=None,
-            foldername=" ",
+            foldername=None,
             folder=None,
             set_PML: bool = True,
             symmetry=None,
             pec_axes=(),
+            cell_widths=None,
     ) -> None:
         """
         Args:
@@ -54,8 +56,8 @@ class Grid:
             permittivity (float, optional): electrical relative permittivity of the background,环境相对介电常数 1.0
             (refractive_index ** 2 = permeability * permittivity, 对大部分材料permeability=1.0)
             courant_number: 科朗数，None为默认
-            foldername: 保存结果的文件夹名称
-            folder: 保存结果的文件夹路径, None为当前目录下的foldername
+            foldername: 指定文件夹名或路径。相对路径仍以当前工作目录为基准。
+            folder: 优先使用此目录。两者均省略时在工作台根目录的 python 下创建独立目录。
             set_PML: 是否设置PML边界条件, 默认True
             symmetry: map axes to +1 (even tangential E) or -1 (odd).
                 Store the low half and terminate the outer wall with PEC.
@@ -80,35 +82,42 @@ class Grid:
                                          grid_spacing=grid_spacing_y)[0]
         grid_zlength = self._handle_unit(lengths=[grid_zlength],
                                          grid_spacing=grid_spacing_z)[0]
-        if folder is not None:
-            self.folder = folder
-        else:
-            current_dir = os.getcwd()
-            self.folder = os.path.join(current_dir, foldername)
-        os.makedirs(self.folder, exist_ok=True)
-
         mirror = None
         if symmetry or pec_axes:
             from .fdtd._symmetry import MirrorDomain
 
-            if subregions is not None:
+            if subregions or cell_widths is not None:
                 raise ValueError("Symmetry requires uniform spacing along each axis")
             mirror = MirrorDomain((grid_xlength, grid_ylength, grid_zlength), symmetry, pec_axes)
             grid_xlength, grid_ylength, grid_zlength = mirror.shape
-        self.x_coordinates = bd.full(grid_xlength, grid_spacing_x)
-        self.y_coordinates = bd.full(grid_ylength, grid_spacing_y)
-        self.z_coordinates = bd.full(grid_zlength, grid_spacing_z)
-
-        if subregions is not None:
-            grid_xlength, grid_ylength, grid_zlength = self.add_subregion(subregions=subregions,
-                                                                          grid_spacing_x=grid_spacing_x,
-                                                                          grid_spacing_y=grid_spacing_y,
-                                                                          grid_spacing_z=grid_spacing_z)
+        if subregions:
+            from .fdtd.mesh import widths_nm
+            if cell_widths is not None:
+                raise ValueError("Choose either subregions or cell_widths")
+            if any(not isinstance(r,Subregion) or r.direction not in ("x","y","z") for r in subregions):
+                raise ValueError("Expected Subregion entries with an axis direction")
+            cell_widths = []
+            dims = (grid_xlength,grid_ylength,grid_zlength)
+            for axis,n,h in zip("xyz",dims,(grid_spacing_x,grid_spacing_y,grid_spacing_z)):
+                specs = [dict(axis=axis,start_nm=r.region_start*1e9,end_nm=r.region_end*1e9,
+                              spacing_nm=r.cell_size*1e9,growth=r.growth)
+                         for r in subregions if r.direction==axis]
+                cell_widths.append(widths_nm(dims,h*1e9,specs)["xyz".index(axis)]*1e-9)
+            grid_xlength,grid_ylength,grid_zlength = map(len,cell_widths)
+        if folder is not None:
+            self.folder = os.fspath(folder)
+        elif foldername is not None and os.fspath(foldername) != " ":
+            self.folder = os.path.join(os.getcwd(), foldername)
+        else:
+            from ._paths import new_output_dir
+            self.folder = new_output_dir("grid")
+        os.makedirs(self.folder, exist_ok=True)
         grid = fdtd.Grid(shape=(grid_xlength, grid_ylength, grid_zlength),
                          grid_spacing=grid_spacing,
                          grid_spacing_x=grid_spacing_x,
                          grid_spacing_y=grid_spacing_y,
                          grid_spacing_z=grid_spacing_z,
+                         cell_widths=cell_widths,
                          permittivity=permittivity,
                          permeability=permeability,
                          courant_number=courant_number,
@@ -120,6 +129,12 @@ class Grid:
         self._grid_zlength = grid_zlength
         # self._total_time = total_time
         self._grid = grid
+        for i,name in enumerate("xyz"):
+            h = (bd.array(grid.cell_widths[i].copy(),dtype=bd.float) if cell_widths is not None
+                 else bd.full(grid.shape[i],getattr(grid,"grid_spacing_"+name)))
+            setattr(self,name+"_coordinates",h)
+        if getattr(permittivity, "ndim", 0) == 0 and np.isscalar(permittivity):
+            self._background_permittivity = float(permittivity)
         if mirror:
             self._grid._symmetry = mirror
 
@@ -132,6 +147,14 @@ class Grid:
         """Grid dimensions before symmetry reduction."""
         mirror = getattr(self._grid, "_symmetry", None)
         return mirror.full_shape if mirror else self._grid.shape
+
+    def coordinates(self,axis,component=None):
+        """Physical edges or Yee component coordinates in metres."""
+        return self._grid.coordinates(axis,component)
+
+    def index_at(self,axis,position,component=None):
+        """Nearest cell boundary or Yee sample to a position in metres."""
+        return self._grid.index_at(axis,position,component)
 
     @property
     def stored_shape(self):
@@ -185,6 +208,9 @@ class Grid:
                     # 如果是整数，跳过单位转换
                     continue
                 else:
+                    if getattr(getattr(self,"_grid",None),"nonuniform",False):
+                        raise ValueError("Use integer mesh indices on a graded grid. "
+                                         "Convert positions with grid.index_at(axis,metres,component).")
                     # 如果是浮点数或浮点张量，进行单位转换
                     lengths[i] = int(bd.round(lengths[i] / grid_spacing))
 
@@ -193,11 +219,11 @@ class Grid:
     def _calculate_time(self) -> int:
         """calculate total time for FDTD simulation
         return: total time in timesteps"""
-        n = bd.sqrt(1 / self._grid.minimum_inverse_permittivity())
-        # 默认传播方向为z default propagating direction: z
-        L = max(self.full_shape) * self._grid.grid_spacing_z
-        time = int(L * 1.5 * n / constants.c / self._grid.time_step)  # Multiply 1.5 to make sure stabilization
-        return time
+        g = self._grid
+        n = 1 / np.sqrt(float(g.minimum_inverse_permittivity()) * float(g._inverse_permeability.min()))
+        length = max((getattr(g,axis) if g.nonuniform else size * getattr(g, "grid_spacing_"+axis))
+                     for size, axis in zip(self.full_shape, "xyz") if size > 1)
+        return max(1, int(1.5 * length * n / constants.c / g.time_step))
 
     def _check_parameters(self,
                           x_start=None, x_end=None, y_start=None, y_end=None, z_start=None, z_end=None,
@@ -248,56 +274,9 @@ class Grid:
                       grid_spacing_x=None,
                       grid_spacing_y=None,
                       grid_spacing_z=None):
-        """王硕在做"""
-        return
-        # subregions中每个方向仅允许有一个subregion
-        for subregion in subregions:
-            cell_size = subregion.cell_size
-            region_start = subregion.region_start
-            region_end = subregion.region_end
-            if direction == "x":
-                self.start_coordinates = round(region_start / grid_spacing_x)
-                self.end_coordinates = round(region_end / grid_spacing_x)
-                subregion_x_coordinates = bd.full(int((region_end - region_start) / cell_size), cell_size)
-                self.x_coordinates = bd.concatenate([self.x_coordinates[:self.start_coordinates],
-                                                     subregion_x_coordinates,
-                                                     self.x_coordinates[end_coordinates:]])
-            if direction == "y":
-                start_coordinates = round(region_start / grid_spacing_y)
-                end_coordinates = round(region_end / grid_spacing_y)
-                subregion_y_coordinates = bd.full(int((region_end - region_start) / cell_size), cell_size)
-                self.y_coordinates = bd.concatenate([self.y_coordinates[:start_coordinates],
-                                                     subregion_y_coordinates,
-                                                     self.y_coordinates[end_coordinates:]])
-            if direction == "z":
-                start_coordinates = round(region_start / grid_spacing_z)
-                end_coordinates = round(region_end / grid_spacing_z)
-                subregion_z_coordinates = bd.full(int((region_end - region_start) / cell_size), cell_size)
-                self.z_coordinates = bd.concatenate([self.z_coordinates[:start_coordinates],
-                                                     subregion_z_coordinates,
-                                                     self.z_coordinates[end_coordinates:]])
-        self.subregion_added = True
-        return len(self.x_coordinates), len(self.y_coordinates), len(self.z_coordinates)
-
-    # def handle_subregion(self, array, subregions: list = None):
-    #     import scipy.ndimage
-    #     def _zoom(array, axis, start, end, new_len):
-    #
-    #         zoom_factor = new_len / (end - start)  # 2 倍缩放
-    #         if axis == 0:
-    #             zoom = (zoom_factor, 1, 1)
-    #         elif axis == 1:
-    #             zoom = (1, zoom_factor, 1)
-    #         elif axis == 2:
-    #             zoom = (1, 1, zoom_factor)
-    #         # 对选中的部分进行缩放
-    #         zoomed_part = scipy.ndimage.zoom(array[:, start:end, :], zoom, order=0)
-    #         return bd.concatenate([array[:, :start, :], zoomed_part, array[:, end:, :]], axis=1)
-    #     _zoom(array, axis=0, start=0, end=10, new_len=20)
-    #     _zoom(array, axis=1, start=0, end=10, new_len=20)
-    #     _zoom(array, axis=2, start=0, end=10, new_len=20)
-    #
-    #     pass
+        if subregions:
+            raise ValueError("Pass subregions to Grid(...) before allocation")
+        return self.stored_shape
 
     def add_object(self, object: photfdtd.Waveguide):
         """添加一个光学波导到网格中
@@ -305,39 +284,105 @@ class Grid:
         Args:
             object: photfdtd.Waveguide object, the waveguide to be added to the grid
             """
-        for internal_object in object._internal_objects:
-
-            if internal_object == 0:
+        from uuid import uuid4
+        group = uuid4().hex
+        parts = []
+        names = set()
+        for part in object._internal_objects:
+            if part == 0:
                 continue
-            else:
-                self._check_parameters(object_to_check=internal_object)
-                self._grid[
-                internal_object.x: internal_object.x + internal_object.xlength,
-                internal_object.y: internal_object.y + internal_object.ylength,
-                internal_object.z: internal_object.z + internal_object.zlength,
-                ] = fdtd.Object(permittivity=internal_object.permittivity, name=internal_object.name,
-                                background_index=internal_object.background_index,
-                                priority_matrix=internal_object.priority_matrix)
-
+            origin = part.x, part.y, part.z
+            size = part.xlength, part.ylength, part.zlength
+            region = tuple(slice(max(0, a), min(n, a + d))
+                           for a, d, n in zip(origin, size, self.stored_shape))
+            if any(s.start >= s.stop for s in region):
+                continue
+            # Clip the raster and mask in the same coordinate system. Keep
+            # the user's original geometry reusable for a different domain.
+            local = tuple(slice(s.start - a, s.stop - a) for s, a in zip(region, origin))
+            def clip(value):
+                if getattr(value, "ndim", 0) < 3:
+                    return value
+                return value[tuple(slice(None) if n == 1 else key
+                                   for key, n in zip(local, value.shape))]
+            if part.name is not None:
+                if part.name in names or hasattr(self._grid, part.name):
+                    raise ValueError(f"Duplicate grid object name: {part.name}")
+                names.add(part.name)
+            member = fdtd.Object(permittivity=clip(part.permittivity), name=part.name,
+                                 background_index=part.background_index,
+                                 priority_matrix=clip(part.priority_matrix))
+            member._group = group
+            parts.append((region, member))
+        if not parts:
+            raise ValueError("The object lies outside the stored domain")
+        for region, member in parts:
+            self._grid[region] = member
+        object._fdtd_group = group
 
     def del_object(self, object: photfdtd.Waveguide):
-        # TODO: unfinished, no use
-        for internal_object in object._internal_objects:
+        """Remove a component and reveal any previously occluded materials.
 
-            if internal_object == 0:
-                continue
-            else:
-
-                self._check_parameters(object_to_check=internal_object)
-                self._grid[
-                internal_object.x: internal_object.x + internal_object.xlength,
-                internal_object.y: internal_object.y + internal_object.ylength,
-                internal_object.z: internal_object.z + internal_object.zlength,
-                ] = fdtd.Object(permittivity=self.background_index ** 2, name="deleted",
-                                background_index=internal_object.background_index,
-                                priority_matrix=internal_object.priority_matrix)
-                self._grid.objects.pop(internal_object)
-        return
+        Replay the surviving ranks in insertion order in each affected box.
+        This editing operation is supported before stepping for ordinary
+        dielectric geometries added through add_object.
+        """
+        g = self._grid
+        group = getattr(object, "_fdtd_group", None)
+        removed = [o for o in g.objects if group and getattr(o, "_group", None) == group]
+        if not removed:
+            raise ValueError("The object has not been added to this grid")
+        if g.time_steps_passed or getattr(getattr(g, "_symmetry", None), "media_ready", False):
+            raise ValueError("Edit materials before stepping the grid")
+        if any(type(o) is not fdtd.Object for o in g.objects):
+            raise ValueError("Deletion requires ordinary dielectric objects")
+        if getattr(g.background_index, "ndim", 0):
+            raise ValueError("Deletion requires a scalar background permittivity")
+        survivors = [o for o in g.objects if o not in removed]
+        background = 1. / getattr(self, "_background_permittivity", float(g.background_index)**2)
+        for part in removed:
+            box = part.x, part.y, part.z
+            rank = g._priority_view(box, 1)
+            rank[...] = 0
+            inverse = g.inverse_permittivity[box]
+            inverse[...] = background
+            for other in survivors:
+                region = other.x, other.y, other.z
+                overlap = tuple((max(a.start, b.start), min(a.stop, b.stop))
+                                for a, b in zip(box, region))
+                if any(a >= b for a, b in overlap):
+                    continue
+                def relative(base):
+                    return tuple(slice(a - s.start, b - s.start)
+                                 for s, (a, b) in zip(base, overlap))
+                target, source = relative(box), relative(region)
+                original = 1 if other.priority is None else other.priority
+                if not np.isscalar(original):
+                    original = (np.broadcast_to(original, (other.Nx, other.Ny, other.Nz))[source]
+                                if isinstance(rank, np.ndarray) else
+                                bd.asarray(original, device=rank.device).expand(
+                                    other.Nx, other.Ny, other.Nz)[source])
+                rank_view, coef_view = rank[target], inverse[target]
+                selected = original > rank_view
+                values = getattr(other, "_compact_inverse", None)
+                if values is None:
+                    values = other.inverse_permittivity
+                shape = (other.Nx, other.Ny, other.Nz, 3)
+                if isinstance(rank, np.ndarray):
+                    values = np.broadcast_to(values, shape)[source]
+                    np.copyto(rank_view, original, where=selected, casting="unsafe")
+                    np.copyto(coef_view, values, where=selected[..., None], casting="unsafe")
+                else:
+                    values = values.expand(shape)[source]
+                    rank_view[selected] = (original if np.isscalar(original)
+                                           else original[selected].to(rank.dtype))
+                    coef_view[selected] = values[selected].to(coef_view.dtype)
+        for part in removed:
+            if part.name is not None and getattr(g, part.name, None) is part:
+                delattr(g, part.name)
+        g.objects[:] = survivors
+        g._refresh_planes = True
+        del object._fdtd_group
 
     def set_PML(self,
                 pml_width=None,
@@ -364,10 +409,13 @@ class Grid:
                                         grid_spacing=self._grid.grid_spacing_z)[0]
         mirror = getattr(self._grid, "_symmetry", None)
         widths = (pml_width_x, pml_width_y, pml_width_z)
-        if mirror:
-            for axis in mirror.signs:
-                if (widths[axis] or 0) > mirror.full_shape[axis] // 2:
-                    raise ValueError("Outer PML cannot extend across the mirror plane")
+        for axis, width in enumerate(widths):
+            if self._grid.nonuniform and self.full_shape[axis]>1 and width:
+                n = self.full_shape[axis]
+                self._grid.local_spacing(axis,0,width+1)
+                self._grid.local_spacing(axis,n-width-1,n)
+            if self.full_shape[axis] > 1 and (width or 0) * 2 >= self.full_shape[axis]:
+                raise ValueError(f"PML on {'xyz'[axis]} must leave an interior cell")
         for axis, width in enumerate(widths):
             if self._grid.shape[axis] == 1 or width is None or width <= 0:
                 continue
@@ -459,7 +507,12 @@ class Grid:
 
         ###
         if self.flag_PML_not_set:
-            self.set_PML((period * constants.c) / 2)
+            seconds = period*self._grid.time_step if isinstance(period, (int, np.integer)) else period
+            if self._grid.nonuniform:
+                h = [v[0] for v in self._grid.cell_widths]
+                self.set_PML(None,*(round(seconds*constants.c/(2*d)) for d in h))
+            else:
+                self.set_PML((seconds * constants.c) / 2)
 
         xlength, x, x_start, x_end = self._handle_unit([xlength, x, x_start, x_end],
                                                        grid_spacing=self._grid.grid_spacing_x)
@@ -480,22 +533,23 @@ class Grid:
             # x = x + xlength // 2
             # y = y + ylength // 2
             # z = z + zlength // 2
-            x, x, y, y, z, z = self._check_parameters(x, x, y, y, z, z)
+            if any(not 0 <= p < n for p, n in zip((x,y,z), self.stored_shape)):
+                raise ValueError("Point source is outside the simulation region")
             self._grid[x, y, z] = fdtd.PointSource(period=period, amplitude=amplitude, phase_shift=phase_shift,
                                                    name=name, cycle=cycle, hanning_dt=hanning_dt, pulse_type=pulse_type,
                                                    pulse_length=pulse_length, offset=offset, polarization=polarization)
 
         elif source_type == "linesource":  # 创建一个线光源
 
-            if not x_start:
+            if x_start is None:
                 x = x - xlength // 2
                 x_start = x
                 x_end = x + xlength
-            if not y_start:
+            if y_start is None:
                 y = y - ylength // 2
                 y_start = y
                 y_end = y + ylength
-            if not z_start:
+            if z_start is None:
                 z = z - zlength // 2
                 z_start = z
                 z_end = z + zlength
@@ -523,32 +577,34 @@ class Grid:
 
 
         elif source_type == "planesource":
-            x = x - xlength // 2
-            y = y - ylength // 2
-            z = z - zlength // 2
-            # 创建一个面光源
-
-            if axis == "x":
-                self._check_parameters(x, x, y, y + ylength, z, z + zlength)
-                self._grid[x: x, y: y + ylength, z: z + zlength] = \
-                    fdtd.PlaneSource(period=period, amplitude=amplitude, phase_shift=phase_shift, name=name,
-                                     waveform=waveform, polarization=polarization, pulse_type=pulse_type,
-                                     pulse_length=pulse_length, offset=offset, axis=axis)
-            elif axis == "y":
-                self._check_parameters(x, x + xlength, y, y, z, z + zlength)
-                self._grid[x: x + xlength, y: y, z: z + zlength] = \
-                    fdtd.PlaneSource(period=period, amplitude=amplitude, phase_shift=phase_shift, name=name,
-                                     waveform=waveform, polarization=polarization, pulse_type=pulse_type,
-                                     pulse_length=pulse_length, offset=offset, axis=axis)
-            elif axis == "z":
-                self._check_parameters(x, x + xlength, y, y + ylength, z, z)
-                self._grid[x: x + xlength, y: y + ylength, z: z] = \
-                    fdtd.PlaneSource(period=period, amplitude=amplitude, phase_shift=phase_shift, name=name,
-                                     waveform=waveform, polarization=polarization, pulse_type=pulse_type,
-                                     pulse_length=pulse_length, offset=offset, axis=axis)
-
+            region = self._plane_slices(axis, (x, y, z), (xlength, ylength, zlength),
+                                        self.stored_shape, closed=False)
+            self._grid[region] = fdtd.PlaneSource(
+                period=period, amplitude=amplitude, phase_shift=phase_shift, name=name,
+                waveform=waveform, polarization=polarization, pulse_type=pulse_type,
+                pulse_length=pulse_length, offset=offset, axis=axis, cycle=cycle)
         else:
             raise ValueError("Invalid source type.")
+
+    @staticmethod
+    def _plane_slices(axis, centre, lengths, shape, *, closed):
+        """PlaneSource uses half-open stops, BlockDetector inclusive stops."""
+        if axis not in ("x", "y", "z"):
+            raise ValueError("Expected x, y or z as plane normal")
+        region = []
+        for a, mid, width, size in zip("xyz", centre, lengths, shape):
+            if mid is None:
+                mid = size // 2
+            if a == axis:
+                width = 1
+            if width < 1:
+                raise ValueError("Plane width must be positive")
+            start = mid - width // 2
+            lo, hi = max(0, start), min(size, start + width)
+            if hi <= lo:
+                raise ValueError("Plane lies outside the simulation region")
+            region.append(slice(lo, hi - int(closed)))
+        return tuple(region)
 
     def _try_to_find_source(self):
         """尝试在网格中找到一个光源
@@ -614,25 +670,9 @@ class Grid:
             source_field = bd.zeros((time, shape[0], shape[1], shape[2], 3))
 
         _Epol = 'xyz'.index(found_source.polarization)
+        from .fdtd.sources import _wave
         for q in range(time):
-            if found_source.pulse_type == "hanning":
-                t1 = int(2 * bd.pi / (found_source.frequency * found_source.pulse_length / found_source.cycle))
-                if q < t1:
-                    vect = source_profile * fdtd.waveforms.hanning(
-                        found_source.frequency, q * found_source.pulse_length, found_source.cycle
-                    )
-                else:
-                    # src = - self.grid.E[self.x, self.y, self.z, 2]
-                    vect = source_profile * 0
-            elif found_source.pulse_type == "gaussian":
-                vect = source_profile * fdtd.waveforms.pulse_oscillation(frequency=found_source.frequency,
-                                                                         t=q * found_source.grid.time_step,
-                                                                         pulselength=found_source.pulse_length,
-                                                                         offset=found_source.offset)
-            else:
-                angle = bd.asarray(2 * bd.pi * q / found_source.period + found_source.phase_shift)
-                vect = source_profile * bd.sin(angle)
-
+            vect = source_profile * _wave(found_source, q)
             if isinstance(found_source, fdtd.PlaneSource):
                 source_field[q, :, :, :, _Epol] = bd.array(vect)
             else:
@@ -646,15 +686,11 @@ class Grid:
                                                          int(shape[2] / 2), _Epol])
         else:
             fr = fdtd.FrequencyRoutines(self._grid, objs=source_field[:, int(size / 2), _Epol])
-        # TODO: 为什么是2*bandwidth
-        spectrum_freqs, fourier = fr.FFT(
-            freq_window_tuple=[found_source.frequency - 2 * found_source.bandwidth,
-                               found_source.frequency + 2 * found_source.bandwidth], )
-        if len(spectrum_freqs) == 0 or len(fourier) == 0:
-            spectrum_freqs, fourier = np.array(spectrum_freqs), np.array(fourier)
+        spectrum_freqs, fourier = fr.FFT(amplitude=True)
+        keep = spectrum_freqs > 0
+        spectrum_freqs, fourier = spectrum_freqs[keep], fourier[keep]
         spectrum = abs(fourier)
-        # time
-        time = bd.linspace(0, len(source_field), len(source_field)) * self._grid.time_step * 1e15
+        time = bd.arange(len(source_field)) * self._grid.time_step * 1e15
 
         # 创建一个画布，包含两个子图
         fig, axes = plt.subplots(2, 2, figsize=(12, 6))  # 1行2列的子图
@@ -666,8 +702,10 @@ class Grid:
             axes[0][0].text(0.5, 0.5, "Space distribution is unavailable for point source",
                             ha="center", va="center", fontsize=12)  # 居中显示文本
         elif isinstance(found_source, fdtd.LineSource):
-            length = bd.linspace(0, len(found_source.profile), len(found_source.profile)) * self._grid.grid_spacing_x
-            axes[0][0].plot(bd.numpy(length * 1e6),
+            coords = np.stack([self.coordinates(a,"E"+found_source.polarization)[getattr(found_source,a)]
+                               for a in "xyz"],axis=1)
+            length = np.r_[0., np.cumsum(np.linalg.norm(np.diff(coords, axis=0), axis=1))]
+            axes[0][0].plot(length * 1e6,
                             bd.numpy(conversions.simE_to_worldE(found_source.profile)))
             # axes[0][0].set_xticks()  # 每隔10个显示一个刻度
             axes[0][0].set_xlabel('um')
@@ -687,7 +725,7 @@ class Grid:
                 raise ValueError("No single dimension found, or more than one dimension is 1")
 
             # 绘制 2D 颜色图
-            im = axes[0][0].imshow(bd.numpy(source_profile_2d), cmap="viridis", aspect="auto", origin="lower")
+            im = axes[0][0].imshow(bd.numpy(source_profile_2d).T, cmap="viridis", aspect="auto", origin="lower")
             # 添加颜色条
             plt.colorbar(im, ax=axes[0][0])
             # 设置标题和标签
@@ -758,10 +796,12 @@ class Grid:
                      zlength: int or float = 1,
                      name: str = 'detector',
                      axis: str = None,
+                     flux_axis: str = None,
                      ):
         """
         Adding detectors
         @param detector_type: 'blockdetector' or 'linedetector'
+        @param flux_axis: Optional plane normal for averaging tangential H onto E before recording.
         @param x_start, y_start, z_start, x_end, y_end, z_end: parameters for 'linedetector'
         @param x, y, z: center position, parameters for 'blockdetector'
         @param xlength, ylength, zlength: cross length, parameters for 'blockdetector'
@@ -806,7 +846,7 @@ class Grid:
             x_start, x_end, y_start, y_end, z_start, z_end = self._check_parameters(
                 x_start, x_end, y_start, y_end, z_start, z_end, domain_shape=self.full_shape
             )
-            self._grid[x_start: x_end, y_start: y_end, z_start: z_end] = fdtd.LineDetector(name=name)
+            self._grid[x_start: x_end, y_start: y_end, z_start: z_end] = fdtd.LineDetector(name=name, flux_axis=flux_axis)
 
         elif detector_type == 'blockdetector':
 
@@ -817,24 +857,9 @@ class Grid:
                     raise ValueError("Parameter 'axis' shouldn't be None for blockdetector in 3D simulation")
                 axis = conversions.number_to_letter(dims_with_size_one[0])
 
-            x -= int(xlength / 2)
-            y -= int(ylength / 2)
-            z -= int(zlength / 2)
-            if axis == "x":
-                self._check_parameters(x, x, y, y + ylength, z, z + zlength)
-                self._grid[x: x,
-                y: y + ylength,
-                z: z + zlength] = fdtd.BlockDetector(name=name, axis=axis)
-            elif axis == "y":
-                self._check_parameters(x, x + xlength, y, y, z, z + zlength)
-                self._grid[x: x + xlength,
-                y: y,
-                z: z + zlength] = fdtd.BlockDetector(name=name, axis=axis)
-            elif axis == "z":
-                self._check_parameters(x, x + xlength, y, y + ylength, z, z)
-                self._grid[x: x + xlength,
-                y: y + ylength,
-                z: z] = fdtd.BlockDetector(name=name, axis=axis)
+            region = self._plane_slices(axis, (x, y, z), (xlength, ylength, zlength),
+                                        self.full_shape, closed=True)
+            self._grid[region] = fdtd.BlockDetector(name=name, axis=axis, flux_axis=flux_axis)
         else:
             raise ValueError("Invalid detector type.")
 
@@ -853,40 +878,23 @@ class Grid:
             raise Exception("No detector found in Grid.")
 
     def detector_profile(self, detector_name: str = None, field: str = "E", field_axis: str = "x", timesteps: int = -1):
-        # 某一时刻的监视器场强分布，并保存为图片。没什么用
-        # The field profile of a detector at a certain timestep, and save it as a picture. Quite useless.
-        # TODO: block detector
-        return
-        if detector_name is not None:
-            found_detector = None
-            for detector in self._grid.detectors:
-                if detector.name == detector_name:
-                    print("Found detector successfully")
-                    found_detector = detector
-                    flag_found_detector = True
-                    break
-            if found_detector is None:
-                print(
-                    "There is no detector named %s in the Grid, trying to find a detector automatically." % detector_name)
-                found_detector = self._try_to_find_detector()
-        else:
-            found_detector = self._try_to_find_detector()
-        # TODO:考虑y和z方向
-        x = found_detector.x
-        x = bd.array(x) * self._grid.grid_spacing_x
-        x_sticks = x
-        field_number = conversions.letter_to_number(field_axis)
-        detector_profile = bd.array([x for x in found_detector.detector_values()["%s" % field]])[timesteps, :,
-                           field_number]
-        plt.plot(x_sticks, detector_profile)
-        plt.xticks()
-        plt.xlabel('um')
-        plt.ylabel("E")
-        plt.legend()
-        plt.title(f"{detector_name}")
-        file_name = "detector_profile_timestep=%i" % timesteps
-        plt.savefig(os.path.join(self.folder, f"{file_name}.png"))
-        plt.close()
+        """Return the signed SI profile of a single field component."""
+        detector = (self._try_to_find_detector() if detector_name is None else
+                    next((d for d in self._grid.detectors if d.name == detector_name), None))
+        if not isinstance(detector, fdtd.LineDetector) or field not in ("E", "H"):
+            raise ValueError("Select a line detector and E or H")
+        data = detector.real_E() if field == "E" else detector.real_H()
+        profile = data[timesteps, :, "xyz".index(field_axis)]
+        coords = np.stack([self.coordinates(a,field+field_axis)[getattr(detector,a)]
+                           for a in "xyz"], axis=1)
+        distance = np.r_[0., np.cumsum(np.linalg.norm(np.diff(coords, axis=0), axis=1))]
+        fig, ax = plt.subplots()
+        ax.plot(distance*1e6, profile)
+        ax.set(xlabel="Distance (µm)", title=detector.name,
+               ylabel=field+field_axis+(" (V/m)" if field == "E" else " (A/m)"))
+        fig.savefig(os.path.join(self.folder, f"detector_profile_timestep={timesteps}.png"))
+        plt.close(fig)
+        return profile
 
     def run(self,
             time=None,
@@ -984,309 +992,106 @@ class Grid:
         except:
             print(f"Unalbe to remove {list_file_path}")
 
-    def calculate_Transmission(self,
-                               detector_name_1: str = None,
-                               detector_name_2: str = None,
-                               wl_start: float = None,
-                               wl_end: float = None,
-                               field_axis: str = "x",
-                               detector_index: int = None,
-                               source_name: str = None,
-                               save_to_txt: bool = True,
-                               grid=None) -> None:
-        """
-        Calculate transmission spectrum, detector required.
+    def calculate_Transmission(self, detector_name_1=None, detector_name_2=None,
+                               wl_start=None, wl_end=None, field_axis=None,
+                               detector_index=None, source_name=None, save_to_txt=True,
+                               grid=None):
+        """Return (vacuum wavelengths in metres, output/input net spectral flux).
 
-        @param detector_name: The name of detector whose data will be calculated, can be None if there is only 1 detector in grid.
-        @param source_name: The name of source whose data will be calculated, can be None if there is only 1 source in grid.
-        @param field_axis: Optional: Default to "x"
-        @param wl_start: Start wavelength
-        @param wl_end: End wavelength
-        @param detector_data: Optional: must be a 1 dimension array
-        @param source_data: Optional: must be a 1 dimension array with same size as detector_data
-        @param detector_index: Optional: Default to center of the detector
-        @param save_to_txt: Optional: Default to True
-        @param grid: Optinal: photfdtd.Grid instance
+        Use two parallel monitors in homogeneous leads. field_axis is the
+        positive surface normal. This net-flux estimate corrects H's half-step
+        in time, but old same-index files do not contain the spatial neighbour.
+        It does not separate propagating modes or incident/reflected waves.
         """
-        # Spectrum
-        # TODO: Not finished yet. Not sure if the right way has been used. Or if it's not that complex?
-        return
-        if grid is None:
-            grid = self
-        source, _, source_spectrum = self.source_data()
-        source_spectrum = abs(source_spectrum)
-        # True先对坡印廷矢量傅里叶变换再积分
-        # False: 先积分算功率再傅里叶变换
-        integral_poynting = True
-        if integral_poynting:
-            for detector in grid._grid.detectors:
-                if detector.name == detector_name_1:
-                    P1 = detector.poynting[:, :, 2]
-                    # P1[P1 > 0] = 0
-                elif detector.name == detector_name_2:
-                    P2 = detector.poynting[:, :, 2]
-                    # P2[P2 > 0] = 0
-            F1, F2 = bd.empty(shape=P1[0].shape, dtype=object), bd.empty(shape=P1[0].shape, dtype=object)
-            for i in range(P1[0].shape[0]):
-                fr = fdtd.FrequencyRoutines(self._grid, objs=P1[:, i])
-                spectrum_freqs_1, fourier = fr.FFT(
-                    freq_window_tuple=[source.frequency - source.bandwidth,
-                                       source.frequency + source.bandwidth], )
-                F1[i] = abs(fourier)
-                fr = fdtd.FrequencyRoutines(self._grid, objs=P2[:, i])
-                spectrum_freqs_2, fourier = fr.FFT(
-                    freq_window_tuple=[source.frequency - source.bandwidth,
-                                       source.frequency + source.bandwidth], )
-                F2[i] = abs(fourier)
-            spectrum_1 = bd.sum(F1, axis=0, keepdims=True)
-            spectrum_2 = bd.sum(F2, axis=0, keepdims=True)
-            Transmission = (spectrum_2 / spectrum_1)[0]
+        grid = self if grid is None else grid
+        if detector_index is not None or source_name is not None:
+            raise ValueError("Integrated flux requires two complete detector recordings")
+        g = grid._grid
+        if detector_name_1 is None and detector_name_2 is None and len(g.detectors) == 2:
+            first, second = g.detectors
         else:
-            for detector in grid._grid.detectors:
-                if detector.name == detector_name_1:
-                    flux_1 = detector.flux[:, 0, 2]
-                elif detector.name == detector_name_2:
-                    flux_2 = detector.flux[:, 0, 2]
-            fr_1 = fdtd.FrequencyRoutines(grid._grid, objs=flux_1)
-            spectrum_freqs_1, fourier_1 = fr_1.FFT(
-                freq_window_tuple=[source.frequency - source.bandwidth,
-                                   source.frequency + source.bandwidth], )
-            fr_2 = fdtd.FrequencyRoutines(grid._grid, objs=flux_2)
-            spectrum_freqs_2, fourier_2 = fr_2.FFT(
-                freq_window_tuple=[source.frequency - source.bandwidth,
-                                   source.frequency + source.bandwidth], )
+            detectors = {d.name: d for d in g.detectors}
+            if detector_name_1 not in detectors or detector_name_2 not in detectors:
+                raise ValueError("Specify two existing field detectors")
+            first, second = detectors[detector_name_1], detectors[detector_name_2]
+        if first is second or type(first) is not type(second):
+            raise ValueError("Two distinct detectors of the same type are required")
 
-            spectrum_1, spectrum_2 = abs(fourier_1), abs(fourier_2)
-            Transmission = spectrum_2 / spectrum_1
+        if field_axis is None:
+            normals = [a for a in "xyz" if len(set(getattr(first, a))) == 1
+                       and len(set(getattr(second, a))) == 1
+                       and getattr(first, a)[0] != getattr(second, a)[0]]
+            if len(normals) != 1:
+                raise ValueError("Specify the flux normal field_axis")
+            field_axis = normals[0]
+        if field_axis not in ("x", "y", "z"):
+            raise ValueError("field_axis must be the flux normal x, y or z")
+        axis = "xyz".index(field_axis)
+        sampling = {getattr(d, "flux_axis", None) for d in (first, second)}
+        if sampling == {None}:
+            import warnings
+            warnings.warn("Native H is spatially staggered. For centred power, set flux_axis "
+                          "on both detectors before recording.", RuntimeWarning, stacklevel=2)
+        elif sampling != {field_axis}:
+            raise ValueError("Flux sample axes must match on both detectors")
 
-            # # Power Spectrums
-            fig, axes = plt.subplots(2, 2, figsize=(12, 6))  # 1行2列的子图
+        def spectrum(probe):
+            if not isinstance(probe, (fdtd.LineDetector, fdtd.BlockDetector)):
+                raise ValueError("Expected field detectors")
+            if len(set(getattr(probe, field_axis))) != 1:
+                raise ValueError("Detector is not perpendicular to field_axis")
+            if g.nonuniform:
+                ds = probe.sample_lengths if isinstance(probe,fdtd.LineDetector) else probe.sample_areas(field_axis).ravel()
+            elif isinstance(probe, fdtd.LineDetector):
+                ds = probe.sample_spacing
+            else:
+                ds = probe.sample_area(field_axis)
+            e, h = probe.real_E(), probe.real_H()
+            if len(e) < 3 or e.shape != h.shape or np.iscomplexobj(e) or np.iscomplexobj(h):
+                raise ValueError("Need at least three paired, real E and H samples")
+            freq = np.fft.rfftfreq(len(e), g.time_step)
+            phase = np.exp(1j*np.pi*freq*g.time_step)  # conjugated H
+            total = np.zeros_like(freq)
+            # Sum cross-spectra in bounded batches instead of two full field FFTs.
+            for a, b, sign in (((axis+1)%3, (axis+2)%3, 1), ((axis+2)%3, (axis+1)%3, -1)):
+                ea = e[..., a].reshape(len(e), -1)
+                hb = h[..., b].reshape(len(e), -1)
+                batch = max(1, 262144 // len(e))
+                for k in range(0, ea.shape[1], batch):
+                    ef = np.fft.rfft(ea[:, k:k+batch], axis=0)
+                    hf = np.fft.rfft(hb[:, k:k+batch], axis=0)
+                    cross = ef*hf.conj()
+                    if g.nonuniform:
+                        cross *= ds[k:k+batch]
+                    total += sign*np.real(phase*np.sum(cross, axis=1))
+            return len(e), freq[1:], total[1:] if g.nonuniform else total[1:]*ds
 
-            axes[0][0].plot(bd.linspace(0, len(flux_1), len(flux_1)) * self._grid.time_step * 1e15, flux_1)
-            axes[0][0].set_xlabel('fs')
-            axes[0][0].set_ylabel('Power (W)')
-            axes[0][0].set_title(f"Power of {detector_name_1}")
-
-            axes[0][1].plot(bd.linspace(0, len(flux_1), len(flux_1)) * self._grid.time_step * 1e15, flux_2)
-            axes[0][1].set_xlabel('fs')
-            axes[0][1].set_ylabel('Power (W)')
-            axes[0][1].set_title(f"Power of {detector_name_2}")
-
-            axes[1][0].plot(spectrum_freqs_1, spectrum_1)
-            axes[1][0].set_xlabel('frequency (THz)')
-            axes[1][0].set_ylabel('Power (W)')
-            axes[1][0].set_title(f"Power spectrum of {detector_name_1}")
-
-            axes[1][1].plot(spectrum_freqs_2, spectrum_2)
-            axes[1][1].set_xlabel('frequency (THz)')
-            axes[1][1].set_ylabel('Power (W)')
-            axes[1][1].set_title(f"Power spectrum of {detector_name_2}")
-
-            plt.tight_layout()
-            plt.savefig(os.path.join(grid.folder, f"Power_{detector_name_1}_{detector_name_2}.png"))
-            plt.close()
-
-        spectrum_wl = constants.c / (spectrum_freqs_1 * (1e-6))
-
-        # Transmission Spectrums
-        fig, axes = plt.subplots(1, 2, figsize=(12, 6))  # 1行2列的子图
-
-        axes[0].plot(conversions.wl_f_conversion((spectrum_wl)), Transmission)
-        axes[0].set_xlabel('frequency (THz)')
-        axes[0].set_ylabel('Normalized transmission')
-        axes[0].set_title("Transmission")
-
-        axes[1].plot(spectrum_wl, Transmission)
-        axes[1].set_xlabel('wavelength (um)')
-        axes[1].set_ylabel('Normalized transmission')
-        axes[1].set_title("Transmission")
-
-        plt.tight_layout()
-        plt.savefig(os.path.join(grid.folder, f"Transmission_{detector_name_1}_{detector_name_2}.png"))
-        plt.close()
-
+        n, freq, pin = spectrum(first)
+        m, _, pout = spectrum(second)
+        if n != m:
+            raise ValueError("Input and output recordings must have the same length")
+        wl = constants.c / freq
+        valid = pin > np.max(abs(pin))*1e-10
+        if wl_start is not None:
+            valid &= wl >= wl_start
+        if wl_end is not None:
+            valid &= wl <= wl_end
+        if not valid.any():
+            raise ValueError("No positive input flux in the selected wavelength range")
+        wl = wl[valid][::-1]
+        ratio = (pout[valid]/pin[valid])[::-1]
         if save_to_txt:
-            bd.savetxt('%s/Transmission.txt' % grid.folder, bd.column_stack((spectrum_wl, Transmission)), fmt='%f',
-                       delimiter='\t',
-                       header='Wavelength (um)\tTransmission', comments='')
+            np.savetxt(os.path.join(grid.folder, "Transmission.txt"), np.column_stack((wl, ratio)),
+                       header="vacuum_wavelength_m   signed_net_flux_ratio")
+        return wl, ratio
 
-    def calculate_Transmission_old(self,
-                                   detector_name_1: str = None,
-                                   detector_name_2: str = None,
-                                   wl_start: float = None,
-                                   wl_end: float = None,
-                                   field_axis: str = "x",
-                                   detector_index: int = None,
-                                   source_name: str = None,
-                                   save_to_txt: bool = True,
-                                   grid=None) -> None:
-        """
-        # TODO:
-        Calculate transmission spectrum, detector required.
+    calculate_Transmission_old = calculate_Transmission
 
-        @param detector_name: The name of detector whose data will be calculated, can be None if there is only 1 detector in grid.
-        @param source_name: The name of source whose data will be calculated, can be None if there is only 1 source in grid.
-        @param field_axis: Optional: Default to "x"
-        @param wl_start: Start wavelength
-        @param wl_end: End wavelength
-        @param detector_data: Optional: must be a 1 dimension array
-        @param source_data: Optional: must be a 1 dimension array with same size as detector_data
-        @param detector_index: Optional: Default to center of the detector
-        @param save_to_txt: Optional: Default to True
-        @param grid: Optinal: photfdtd.Grid instance
-        """
-        # Spectrum
-        return
-        field_axis = fdtd.conversions.letter_to_number(field_axis)
-        if grid is None:
-            grid = self
-        for detector in grid._grid.detectors:
-            if detector.name == detector_name_1:
-                flux_1 = detector.flux[:, 0, 2]
-            elif detector.name == detector_name_2:
-                flux_2 = detector.flux[:, 0, 2]
+    def _sweep_(self, wl_start=1.5, wl_end=1.6, points=100, material=""):
+        raise NotImplementedError("Use explicit material-specific sweeps or the workbench R/T monitor")
 
-        plt.plot(flux_1)
-        plt.savefig(os.path.join(grid.folder, f"flux_1.png"))
-        plt.close()
-        plt.plot(flux_2)
-        plt.savefig(os.path.join(grid.folder, f"flux_2.png"))
-        plt.close()
-
-        source = self._try_to_find_source()
-        fr_1 = fdtd.FrequencyRoutines(grid._grid, objs=flux_1)
-        spectrum_freqs_1, fourier_1 = fr_1.FFT(
-            freq_window_tuple=[source.frequency - source.bandwidth,
-                               source.frequency + source.bandwidth], )
-
-        fr_2 = fdtd.FrequencyRoutines(grid._grid, objs=flux_2)
-        spectrum_freqs_2, fourier_2 = fr_2.FFT(
-            freq_window_tuple=[source.frequency - source.bandwidth,
-                               source.frequency + source.bandwidth], )
-
-        spectrum_1, spectrum_2 = abs(fourier_1), abs(fourier_2)
-
-        spectrum_wl = constants.c / (spectrum_freqs_1 * (1e-6))
-        Transmission = spectrum_2 / spectrum_1
-        Transmission[Transmission > 1] = 1
-
-        # 创建一个画布，包含两个子图
-        fig, axes = plt.subplots(1, 2, figsize=(12, 6))  # 1行2列的子图
-        # Spectrum
-        axes[0].plot(conversions.wl_f_conversion((spectrum_wl)), Transmission)
-        axes[0].set_xlabel('frequency (THz)')
-        axes[0].set_title("Transmission")
-
-        axes[1].plot(spectrum_wl, Transmission)
-        axes[1].set_xlabel('wavelength (um)')
-        axes[1].set_title("Transmission")
-
-        plt.tight_layout()
-        plt.savefig(os.path.join(grid.folder, f"Transmission_{detector_name_1}_{detector_name_2}.png"))
-        plt.close()
-
-        if save_to_txt:
-            bd.savetxt('%s/Transmission.txt' % grid.folder, bd.column_stack((spectrum_wl, Transmission)), fmt='%f',
-                       delimiter='\t',
-                       header='Wavelength (um)\tTransmission', comments='')
-
-    def _sweep_(self,
-                wl_start: float = 1.5,
-                wl_end: float = 1.6,
-                points: int = 100,
-                material: str = "") -> None:
-        """
-        #TODO: 这个函数需要重写
-        频率扫描
-        @param material: 材料
-        @param wl_start: 起始波长
-        @param wl_end: 结束波长
-        @param points: 计算点数
-        """
-        # 读取折射率数据。把文件路径替换为保存折射率数据的路径
-        # TODO: 改为自动识别object的材料并修改折射率
-        return
-        index = Index('D:/下载内容/photfdtd-main/photfdtd/折射率数据/%s.csv' % material)
-        index._fit_()
-
-        # 创建保存文件夹
-        self.wl_start = wl_start
-        self.wl_end = wl_end
-        self.points = points
-        # makedirs("fdtd_output", exist_ok=True)
-        # folder = "fdtd_output_" + folder
-        # # 在fdtd_output文件夹下创建文件夹，
-        # self.folder = os.path.abspath(path.join("fdtd_output", folder))
-        # makedirs(self.folder, exist_ok=True)
-        dic = {}
-        for wl in bd.linspace(wl_start, wl_end, points):
-            for attr in dir(self._grid):
-                # 遍历grid的所有属性
-                try:
-                    if isinstance(getattr(self._grid, attr), fdtd.Object):
-                        # 找到Object类型的属性并修改permittivity属性
-                        getattr(self._grid, attr).permittivity[
-                            getattr(self._grid, attr).permittivity != 1] = bd.square(index.fit_function_Reindex(wl))
-                        # inverse_permittivity: 逆电容率（介电常数），即permittivity的倒数
-                        getattr(self._grid, attr).inverse_permittivity[
-                            getattr(self._grid, attr).inverse_permittivity != 1] = 1 / bd.square(
-                            index.fit_function_Reindex(wl))
-                        # print("已修改object")
-                    else:
-                        continue
-                except:
-                    continue
-            for i in range(len(self._grid.sources)):
-                # 修改光波长
-                self._grid.sources[i].period = self._grid._handle_time(wl * 10 ** -6 / 299792458)
-                # print("已修改source")
-
-            self.run()
-
-            # TODO: 面监视与点监视器
-            # 保存监视器数据
-            for detector in self._grid.detectors:
-                dic[detector.name + " (E)" + " %f" % wl] = [x for x in detector.detector_values()["E"]]
-                dic[detector.name + " (H)" + " %f" % wl] = [x for x in detector.detector_values()["H"]]
-                detector.E = []
-                detector.H = []
-            # for attr in dir(self._grid):
-            #     # 遍历grid的所有属性
-            #     try:
-            #         if isinstance(getattr(self._grid, attr), fdtd.LineDetector):
-            #             # 找到 LineDetectr 类型的属性并设置E与H场=0
-            #             getattr(self._grid, attr).E = []
-            #             getattr(self._grid, attr).H = []
-            #     except:
-            #         pass
-            # 重置grid
-            self._grid.reset()
-
-        # 保存detector_readings_sweep.bdz文件
-        np.savez(os.path.join(self.folder, "detector_readings_sweep"), **dic)
-
-    def _plot_sweep_result(self,
-                           folder: str = ""):
-        return
-        # TODO: 完成它
-        if folder == "":
-            folder = self.folder
-
-        for file_name in os.listdir(folder):
-            if file_name.endswith('_sweep.npz'):
-                # 识别_sweep.bdz文件
-                # self.full_path = os.path.join(self.folder, file_name)
-                self.calculate_T(full_path=os.path.join(folder, file_name))
-        print(self.T)
-
-        x = bd.linspace(self.wl_start, self.wl_end, self.points)
-
-        # TODO: 除了光源监视器外只能设置一个监视器，只能看一个端口的透过率，完善它。
-        plt.plot(x, self.T)
-        plt.xlabel('Wavelength (μm)')
-        plt.ylabel("T")
-        plt.savefig(fname='%s//wl-%s.png' % (self.folder, "T"))
-        plt.show()
+    def _plot_sweep_result(self, folder=""):
+        raise NotImplementedError("This legacy sweep format has no calibrated incident reference")
 
     def save_simulation_old(self):
         """
@@ -1390,28 +1195,29 @@ class Grid:
 
         return E, H
 
-    def slice_grid(self, grid=None, x_slice=[], y_slice=[], z_slice=[]):
-        """
-        切割grid，以切割后的grid创建grid_sliced
-        Slice the grid to create a new grid_sliced.
-        @param grid: photfdtd.Grid
-        @param x_slice: list. X range that will be sliced
-        @param y_slice:
-        @param z_slice:
-        @return: Sliced grid
-        """
-        # TODO: 磁导率？
-        if grid is None:
-            grid = self
-
-        grid_sliced = Grid(grid_xlength=x_slice[1] - x_slice[0], grid_ylength=y_slice[1] - y_slice[0],
-                           grid_zlength=z_slice[1] - z_slice[0], grid_spacing=grid._grid.grid_spacing,
-                           permittivity=self.background_index ** 2, foldername="%s_sliced_grid" % grid.folder)
-        region = slice(*x_slice), slice(*y_slice), slice(*z_slice)
-        grid_sliced._grid.inverse_permittivity = grid._grid.inverse_permittivity_region(region)
-
-        return grid_sliced
-
+    def slice_grid(self, grid=None, x_slice=None, y_slice=None, z_slice=None):
+        """Copy the stored material region. Bounds are half-open cell indices."""
+        grid = self if grid is None else grid
+        g = grid._grid
+        region, shape = [], []
+        for bounds, size in zip((x_slice, y_slice, z_slice), g.shape):
+            lo, hi = bounds if bounds is not None and len(bounds) else (0, size)
+            if not 0 <= lo < hi <= size:
+                raise ValueError("Invalid material slice")
+            region.append(slice(lo, hi))
+            shape.append(hi - lo)
+        region = tuple(region)
+        inv_mu = g._inverse_permeability
+        mu = 1 / float(inv_mu[0]) if inv_mu.ndim == 1 else 1 / inv_mu[region]
+        result = Grid(*shape, grid_spacing=g.grid_spacing,
+                      cell_widths=tuple(h[s] for h,s in zip(g.cell_widths,region)) if g.nonuniform else None,
+                      grid_spacing_x=g.grid_spacing_x, grid_spacing_y=g.grid_spacing_y,
+                      grid_spacing_z=g.grid_spacing_z, courant_number=None,
+                      permittivity=1/g.inverse_permittivity_region(region), permeability=mu,
+                      folder=f"{grid.folder}_sliced_grid")
+        result.background_index = grid.background_index
+        result._grid.background_index = grid._grid.background_index
+        return result
 
     """Visualization functions"""
     def save_fig(self,
@@ -1566,32 +1372,19 @@ class Grid:
 
 
         """
-        print("Drawing dB map is not available currently.")
-        return
-        # FIXME: 由于detector数据保存方式的修改，该函数目前无法使用。需要读取h5文件
-        if not axis:
-            # Tell which dimension to draw automatically
-            dims_with_size_one = [i for i, size in enumerate(grid._grid.shape) if size == 1]
-            if not dims_with_size_one:
-                raise ValueError("Parameter 'axis' should not be None for 3D simulation")
-            axis = conversions.number_to_letter(dims_with_size_one[0])
-        if not folder:
-            folder = grid.folder
-        if not total_time:
-            total_time = grid._grid.time_passed
+        if field not in ("E", "H"):
+            raise ValueError("Choose E or H")
+        maps = {}
         for detector in grid._grid.detectors:
-            if isinstance(detector, fdtd.detectors.BlockDetector):
-                fdtd.dB_map_2D(block_det=bd.array([x for x in detector.detector_values()["%s" % field]]),
-                               interpolation=interpolation, axis=axis, field=field, field_axis=field_axis,
-                               save=save, folder=folder, name_det=detector.name, total_time=total_time)
-
-            # dic[detector.name + " (E)"] = bd.array([x for x in detector.detector_values()["E"]])
-            # dic[detector.name + " (H)"] = bd.array([x for x in detector.detector_values()["H"]])
-        # if block_det != None:
-        #     data = block_det
-        #     name_det = block_det.name
-        # else:
-        #     data = data[name_det + " (%s)" % field]
+            if isinstance(detector, fdtd.BlockDetector) and axis in (None, detector.axis):
+                maps[detector.name] = viz.dB_map_2D(
+                    block_det=detector.real_E() if field == "E" else detector.real_H(),
+                    interpolation=interpolation, axis=axis or detector.axis, field=field,
+                    field_axis=field_axis, save=save, folder=folder or grid.folder,
+                    name_det=detector.name, total_time=total_time or grid._grid.time_passed)
+        if not maps:
+            raise ValueError("No matching plane detector")
+        return maps
 
     def plot_field(self, axis="y", axis_index=0, field="E", field_axis=None, folder=None, cmap="jet",
                    show_geometry=True, show_field=True, vmax=None, vmin=None):
@@ -1748,55 +1541,10 @@ class Grid:
     @staticmethod
     def plot_fieldtime(grid=None, folder=None, field_axis="z", field="E", index=None, index_3d=None, name_det=None):
         """
-        Draw and save the field vs time of a point, no use currently. 绘制监视器某一点的时域场图 没什么用
-        @param grid: Photfdtd.Grid
-        @param folder: Optional. The folder path to save the dB map. Default to grid.folder. 保存图片的地址，默认为grid.folder
-        @param data: read_simulation()读到的数据
-        @param field_axis: x, y, z of E or H
-        @param field: “E“或”H“
-        @param index: 用于线监视器，选择读取数据的点
-        @param index_3d: 三维数组：用于面监视器，选择读取数据的点
-        @param name_det: 监视器的名称
+        Plot one recorded field component against physical time.
         """
-        return
-        data = None
-        for detector in grid._grid.detectors:
-            if detector.name == name_det:
-                if field == "E":
-                    data = bd.array(detector.real_E())
-                elif field == "H":
-                    data = bd.array(detector.real_H())
-                else:
-                    raise ValueError("Parameter field should be either 'E' or 'H")
-        if data is None:
-            print("ValueError when using plot_fieldtime: No detector named '%s'" % name_det)
-            return
-        if folder is None:
-            folder = grid.folder
-        plt.figure()
-
-        if data.ndim == 3:
-            if index == None:
-                index = int(data.shape[1] / 2)
-            plt.plot(range(len(data)), data[:, index, ord(field_axis) - 120], linestyle='-', label="Experiment")
-            plt.ylabel('%s%s' % (field, field_axis))
-            plt.xlabel("timesteps")
-            plt.title("%s%s-t" % (field, field_axis))
-            file_name = "%s%s" % (field, field_axis)
-            plt.savefig(os.path.join(folder, f"{file_name}.png"))
-            plt.close()
-        else:
-            if index_3d == None:
-                index_3d = [int(data.shape[0] / 2), int(data.shape[1] / 2), int(data.shape[2] / 2)]
-            plt.plot(range(len(data)), data[:, index_3d[0], index_3d[1], index_3d[2], ord(field_axis) - 120],
-                     linestyle='-',
-                     label="Experiment")
-            plt.ylabel('%s%s' % (field, field_axis))
-            plt.xlabel("timesteps")
-            plt.title("%s%s-t" % (field, field_axis))
-            file_name = "%s%s" % (field, field_axis)
-            plt.savefig(os.path.join(folder, f"{file_name}.png"))
-            plt.close()
+        return viz.plot_fieldtime(grid=grid, folder=folder, field_axis=field_axis,
+                                  field=field, index=index, index_3d=index_3d, name_det=name_det)
 
     def visualize_single_detector(self,
                                   detector=None,

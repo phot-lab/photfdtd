@@ -1,6 +1,10 @@
 [tool.poetry]
 name = "photfdtd"
 packages = [{ include = "photfdtd" }]
+include = [
+    { path = "photfdtd/gui/static/*", format = ["sdist", "wheel"] },
+    { path = "photfdtd/materials/*.csv", format = ["sdist", "wheel"] }
+]
 
 version = "1.1.6"
 description = "PhotFDTD/Pyphotpassive, based on the excellent works of Floris Laporte (https://github.com/flaport/fdtd) and Philip Main (https://github.com/philmain28/philsol?tab=readme-ov-file), realizes 3D FDTD simulation and FDE mode computation, along with dozens of packaged components and user-friendly examples."
@@ -20,6 +24,13 @@ scipy = "*"
 tqdm = "*"
 tabulate = "*"
 pandas = "*"
+h5py = "*"
+psutil = { version = ">=5.9", optional = true }
+klayout = { version = ">=0.30", optional = true }
+
+[tool.poetry.extras]
+gui = ["psutil", "klayout"]
+gds = ["klayout"]
 
 [build-system]
 requires = ["poetry-core"]

@@ -1,0 +1,46 @@
+{
+  "name": "Phase-fit pulse",
+  "dx_nm": 40,
+  "core": 2.15,
+  "width_nm": 480,
+  "carrier_nm": 1450,
+  "fit": false,
+  "backend": "numpy",
+  "shape": [
+    1152,
+    48,
+    1
+  ],
+  "steps": 5200,
+  "updates": 287539200,
+  "setup_s": 0.014693400007672608,
+  "run_s": 13.62268219992984,
+  "available_estimate_mib": 230,
+  "fit_info": null,
+  "measurements": [
+    {
+      "wavelength_nm": 1406.5,
+      "neff": 1.8614497774966572,
+      "analytic": 1.8526065534410463,
+      "error": 0.008843224055610888,
+      "phase_residual_max_rad": 0.000594071562353804,
+      "min_field": 54.917736813029435
+    },
+    {
+      "wavelength_nm": 1450,
+      "neff": 1.8483994889018103,
+      "analytic": 1.8400947279117448,
+      "error": 0.008304760990065496,
+      "phase_residual_max_rad": 0.0006667104999600326,
+      "min_field": 54.798997854523435
+    },
+    {
+      "wavelength_nm": 1493.5,
+      "neff": 1.835646190808999,
+      "analytic": 1.8277503578710126,
+      "error": 0.007895832937986347,
+      "phase_residual_max_rad": 0.0006722734732456104,
+      "min_field": 53.22294319386225
+    }
+  ]
+}

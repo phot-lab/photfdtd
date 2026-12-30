@@ -22,26 +22,72 @@ from . import _cuda
 from .constants import X, Y, Z, c
 from .conversions import simE_to_worldE, simH_to_worldH
 import h5py
-from numpy import cross
+import numpy as np
+
+
+def _samples(key, size, *, closed):
+    """Resolve negative indices and strides before indexing any backend.
+
+    A block spans both endpoints by convention. Lines use Python half-open
+    slices, with equal endpoints retained for historical point definitions.
+    """
+    if isinstance(key, list):
+        if not key or any(i < -size or i >= size for i in key):
+            raise IndexError("Detector index outside grid")
+        return [i % size for i in key]
+    start, stop, step = key.indices(size)
+    if closed and key.stop is not None and -size <= key.stop < size:
+        stop += 1 if step > 0 else -1
+    if not closed and key.start == key.stop and key.start is not None and -size <= key.start < size:
+        return [key.start % size]
+    values = list(range(start, stop, step))
+    if not values:
+        raise ValueError("Empty detector extent")
+    return values
+
+
+def _uniform_stride(axis):
+    if len(axis) == 1:
+        return 1
+    delta = np.diff(axis)
+    if not delta[0] or not np.all(delta == delta[0]):
+        raise ValueError("Flux requires distinct, uniformly spaced samples")
+    return abs(int(delta[0]))
 
 
 class _FieldDetector:
     """Collect independent field snapshots and stream runs to HDF5."""
 
-    def __init__(self, name=None):
+    def __init__(self, name=None, *, flux_axis=None):
+        if flux_axis not in (None, "x", "y", "z"):
+            raise ValueError("flux_axis must be x, y or z")
+        self.flux_axis = flux_axis
         self.grid = None
         self.E = []
         self.H = []
         self.name = name
 
     def _register_grid(self, grid, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice):
-        if self.name is not None and hasattr(grid, self.name):
-            print(f"The grid already has an attribute with name {self.name}")
-            return
+        if self.name is None:
+            number = len(grid.detectors)
+            while hasattr(grid, f"detector_{number}"):
+                number += 1
+            self.name = f"detector_{number}"
+        if (not isinstance(self.name, str) or not self.name or self.name in (".", "..")
+                or any(token in self.name for token in ("/", "\\", ":"))):
+            raise ValueError("Use a plain detector name without path separators")
+        if hasattr(grid, self.name):
+            raise ValueError(f"The grid already has an attribute named {self.name}")
         self.grid = grid
         mirror = getattr(grid, "_symmetry", None)
         self._domain_shape = mirror.full_shape if mirror else grid.shape
         self.x, self.y, self.z = self._handle_slices(x, y, z)
+        if self.flux_axis is not None:
+            normal = getattr(self, self.flux_axis)
+            if len(set(normal)) != 1 or normal[0] <= 0:
+                raise ValueError("Flux monitor needs a constant normal coordinate and the preceding cell")
+            if mirror and mirror.signs:
+                raise ValueError("Use full-domain sampling for spatially averaged H")
         if mirror and mirror.signs and getattr(grid.E, "is_cuda", False):
             vectors = mirror.normalized_coordinates((self.x, self.y, self.z))
             self._mirror_indices = tuple(bd.array(v, dtype=bd.int) for v in vectors)
@@ -67,6 +113,11 @@ class _FieldDetector:
         """Append consecutive runs; a reset clock begins a fresh recording."""
         if not hasattr(self, "_mirror_indices"):
             self._prepare_indices()
+        if self.grid.folder is None:
+            # No output directory was requested. Manual and run() samples
+            # remain in memory and can be read through the same SI accessor.
+            return
+        os.makedirs(self.grid.folder, exist_ok=True)
         target = os.path.join(self.grid.folder, str(self.name))
         continuing = self.grid.time_steps_passed and getattr(self, "_target", None) == target
         self._target = target
@@ -76,8 +127,13 @@ class _FieldDetector:
             mode = "a" if continuing else "w"
             with h5py.File(f"{target}_{field}.h5", mode) as f:
                 if field not in f:
-                    f.create_dataset(field, shape=(0, *self._sample_shape),
-                                     maxshape=(None, *self._sample_shape), dtype="float32")
+                    dtype = np.dtype(str(getattr(self.grid, field).dtype).split(".")[-1])
+                    ds = f.create_dataset(field, shape=(0, *self._sample_shape),
+                                          maxshape=(None, *self._sample_shape), dtype=dtype)
+                    ds.attrs["units"] = "V/m" if field == "E" else "A/m"
+                    ds.attrs["time_step_s"] = self.grid.time_step
+                    ds.attrs["offset_steps"] = 0. if field == "E" else .5
+                    ds.attrs["flux_axis"] = getattr(self, "flux_axis", None) or ""
             # Include any manual steps collected before this run.
             if getattr(self, field):
                 self._flush(field, convert)
@@ -120,6 +176,28 @@ class _FieldDetector:
                 sample = self.grid._symmetry.gather(data, self._plans[field])
             else:
                 sample = self._snapshot(data)
+        if field == "H" and getattr(self, "flux_axis", None):
+            # For S_a, H_b is displaced by +1/2 along a from E_c and H_c
+            # likewise from E_b. Keep H_a native. No second history is needed.
+            axis = "xyz".index(self.flux_axis)
+            previous = list(self._indices)
+            index = previous[axis]
+            previous[axis] = (slice(index.start-1, index.stop-1)
+                              if isinstance(index, slice) else index-1)
+            other = data[tuple(previous)]
+            here = .5
+            if self.grid.nonuniform:
+                widths = self.grid.cell_widths[axis]
+                j = int(getattr(self,self.flux_axis)[0])
+                here = float(widths[j-1]/(widths[j-1]+widths[j]))
+            for i in range(3):
+                if i != axis:
+                    if here == .5:
+                        sample[..., i] += other[..., i]
+                        sample[..., i] *= .5
+                    else:
+                        sample[..., i] *= here
+                        sample[..., i] += (1.-here)*other[..., i]
         history = getattr(self, field)
         history.append(sample)
         # Outside grid.run(), direct step() retains every snapshot in RAM.
@@ -138,13 +216,26 @@ class _FieldDetector:
     def detect_H(self):
         self._record("H", simH_to_worldH)
 
+    def _si_history(self, field, convert):
+        """Return SI samples, including flushed runs and trailing manual steps."""
+        pieces = []
+        target = getattr(self, "_target", None)
+        if target:
+            with h5py.File(f"{target}_{field}.h5", "r") as handle:
+                pieces.append(handle[field][...])
+        data = getattr(self, field)
+        if len(data):
+            samples = bd.stack(data) if isinstance(data, list) else data
+            pieces.append(bd.numpy(convert(samples)))
+        if not pieces:
+            raise ValueError("Detector has no recorded samples")
+        return pieces[0] if len(pieces) == 1 else np.concatenate(pieces)
+
     def real_E(self):
-        data = bd.stack(self.E) if isinstance(self.E, list) else self.E
-        return simE_to_worldE(data)
+        return self._si_history("E", simE_to_worldE)
 
     def real_H(self):
-        data = bd.stack(self.H) if isinstance(self.H, list) else self.H
-        return simH_to_worldH(data)
+        return self._si_history("H", simH_to_worldH)
 
     def __repr__(self):
         return f"{self.__class__.__name__}(name={repr(self.name)})"
@@ -190,73 +281,110 @@ class LineDetector(_FieldDetector):
 
         """
 
-        # if list-indices were chosen:
-        if isinstance(x, list) and isinstance(y, list) and isinstance(z, list):
-            if len(x) != len(y) or len(y) != len(z) or len(z) != len(x):
-                raise IndexError(
-                    "sources require grid to be indexed with slices or equal length list-indices"
-                )
-            return x, y, z
-
-        # if a combination of list-indices and slices were chosen,
-        # convert the list-indices to slices.
-        # TODO: maybe issue a warning here?
-        if isinstance(x, list):
-            x = slice(x[0], x[-1], None)
-        if isinstance(y, list):
-            y = slice(y[0], y[-1], None)
-        if isinstance(z, list):
-            z = slice(z[0], z[-1], None)
-
-        # if we get here, we can assume slices:
-        x0 = x.start if x.start is not None else 0
-        y0 = y.start if y.start is not None else 0
-        z0 = z.start if z.start is not None else 0
-        x1 = x.stop if x.stop is not None else self._domain_shape[0]
-        y1 = y.stop if y.stop is not None else self._domain_shape[1]
-        z1 = z.stop if z.stop is not None else self._domain_shape[2]
-
-        # we can now convert these coordinates into index lists
-        m = max(1, abs(x1 - x0), abs(y1 - y0), abs(z1 - z0))
-        x = [v.item() for v in bd.array(bd.linspace(x0, x1, m, endpoint=False), bd.int)]
-        y = [v.item() for v in bd.array(bd.linspace(y0, y1, m, endpoint=False), bd.int)]
-        z = [v.item() for v in bd.array(bd.linspace(z0, z1, m, endpoint=False), bd.int)]
-        return x, y, z
+        keys = (x, y, z)
+        axes = tuple(_samples(k, n, closed=False)
+                     for k, n in zip(keys, self._domain_shape))
+        m = max(map(len, axes))
+        if all(isinstance(k, list) for k in keys):
+            if any(len(axis) != m for axis in axes):
+                raise IndexError("Line detector coordinate lists must have equal lengths")
+            return axes
+        # Follow the diagonal when several sliced dimensions vary.
+        return tuple([axis[i*len(axis)//m] for i in range(m)] for axis in axes)
 
     @property
     def poynting(self):
-        # 似乎乘以H的共轭或非共轭都一样（因为H不是复数？）
+        """Approximate signed local E×H in W/m², at E sample times.
 
-        return c * cross(self.E, self.H, axis=-1)
+        H is time-centred except at the first sample (one-sided). With flux_axis the
+        named normal component uses spatially centred H. Other components
+        retain spatial staggering. Use modal monitors for directional power.
+        """
+        e, h = self.real_E(), self.real_H()
+        if e.shape != h.shape:
+            raise ValueError("E and H must cover the same time interval")
+        if np.iscomplexobj(e) or np.iscomplexobj(h):
+            raise ValueError("Use Analyse(..., phasor=True) with collocated peak phasors")
+        if len(h) > 1:
+            h[1:] = .5 * (h[1:] + h[:-1])
+        return np.cross(e, h)
 
+    @property
+    def sample_lengths(self):
+        """Per-sample primal lengths on an axis-aligned monitor."""
+        axes = (self.x,self.y,self.z)
+        varying = [i for i,a in enumerate(axes) if len(set(a))>1]
+        if len(varying)!=1 or not np.all(abs(np.diff(axes[varying[0]]))==1):
+            raise ValueError("Use a contiguous axis-aligned line for graded flux")
+        i = varying[0]
+        return self.grid.cell_widths[i][axes[i]] if self.grid.nonuniform else np.full(
+            len(axes[i]),getattr(self.grid,"grid_spacing_"+"xyz"[i]))
+
+    @property
+    def sample_spacing(self):
+        """Distance between consecutive sample centres on a straight line."""
+        pos = np.asarray((self.x, self.y, self.z)).T
+        if len(pos) < 2:
+            raise ValueError("A point detector has no integration length")
+        delta = np.diff(pos, axis=0)
+        if not np.array_equal(delta, np.broadcast_to(delta[0], delta.shape)) or not delta[0].any():
+            raise ValueError("Flux requires a uniformly sampled straight line")
+        if self.grid.nonuniform:
+            weights = self.sample_lengths
+            if not np.allclose(weights,weights[0],rtol=1.e-12,atol=0):
+                raise ValueError("Variable spacing: use sample_lengths")
+            return float(weights[0])
+        step = [getattr(self.grid, "grid_spacing_"+axis) for axis in "xyz"]
+        return float(np.linalg.norm(delta[0] * step))
 
     @property
     def flux(self):
-        # energy flux (power)
-        # *(self.poynting > 0)
-        # * self.grid.grid_spacing_x * self.grid.grid_spacing_y
-        return bd.sum(self.poynting, axis=1, keepdims=True)
+        """Vector line integral in W/m, with shape (time,1,3)."""
+        if self.grid.nonuniform:
+            return np.sum(self.poynting*self.sample_lengths[None,:,None],axis=1,keepdims=True)
+        return self.sample_spacing * np.sum(self.poynting, axis=1, keepdims=True, dtype=np.float64)
 
 
 class BlockDetector(_FieldDetector):
     """A detector over a Cartesian block, including both slice endpoints."""
 
-    def __init__(self, name=None, axis="y"):
-        super().__init__(name)
+    def __init__(self, name=None, axis="y", *, flux_axis=None):
+        super().__init__(name, flux_axis=flux_axis)
         self.axis = axis
 
     def _handle_slices(self, x, y, z):
-        def coordinates(key, extent):
-            if isinstance(key, list):
-                return key
-            start = key.start if key.start is not None else 0
-            stop = key.stop if key.stop is not None else extent - 1
-            # The high-level API uses equal endpoints for a single plane.
-            if stop == extent:
-                stop -= 1
-            return list(range(start, stop + 1))
+        return tuple(_samples(key, n, closed=True)
+                     for key, n in zip((x, y, z), self._domain_shape))
 
-        return tuple(coordinates(key, size) for key, size in zip((x, y, z), self._domain_shape))
+    def sample_areas(self,normal):
+        """Primal area of each sampled face, ordered like the snapshot."""
+        if normal not in ("x","y","z") or len(getattr(self,normal))!=1:
+            raise ValueError("Expected one layer along the flux normal")
+        spans = []
+        for axis,name in enumerate("xyz"):
+            points = getattr(self,name)
+            if name==normal:
+                spans.append(np.ones(1))
+            elif self.grid.nonuniform:
+                if _uniform_stride(points)!=1:
+                    raise ValueError("Use contiguous samples for graded flux")
+                spans.append(self.grid.cell_widths[axis][points])
+            else:
+                spans.append(np.full(len(points),_uniform_stride(points)*getattr(self.grid,"grid_spacing_"+name)))
+        return spans[0][:,None,None]*spans[1][None,:,None]*spans[2][None,None,:]
+
+    def sample_area(self, normal):
+        """Physical area per sample on a Cartesian plane, including strides."""
+        if normal not in ("x", "y", "z") or len(getattr(self, normal)) != 1:
+            raise ValueError("Block must have a single layer along its flux normal")
+        if self.grid.nonuniform:
+            areas = self.sample_areas(normal)
+            if not np.allclose(areas,areas.flat[0],rtol=1.e-12,atol=0):
+                raise ValueError("Variable areas: use sample_areas")
+            return float(areas.flat[0])
+        return float(np.prod([_uniform_stride(getattr(self, a)) *
+                              getattr(self.grid, "grid_spacing_" + a)
+                              for a in "xyz" if a != normal]))
 
     def _prepare_indices(self):
         axes = (self.x, self.y, self.z)
@@ -340,67 +468,17 @@ class CurrentDetector:
             Hence the detector spans the VOLUME of the cube
             defined by the slices in the grid.
         """
-        if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                print(f"The grid already has an attribute with name {self.name}")
-                return
-
+        if self.name is not None and hasattr(grid, self.name):
+            raise ValueError(f"The grid already has an attribute named {self.name}")
+        coords = tuple(_samples(key, size, closed=True)
+                       for key, size in zip((x, y, z), grid.shape))
+        if any(size > 1 and min(axis) == 0 for axis, size in zip(coords, grid.shape)):
+            raise ValueError("Current loop requires one preceding cell along each active axis")
+        self.x, self.y, self.z = coords
         self.grid = grid
-        self.grid.detectors.append(self)
-
-        self.x, self.y, self.z = self._handle_slices(x, y, z)
-
-    def _handle_slices(
-            self, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
-    ) -> Tuple[List, List, List]:
-        """Convert slices in the grid to lists
-
-        This is necessary to make the source span the volume
-        defined by the slices.
-
-        Args:
-            x: The x-location of the volume in the grid
-            y: The y-location of the volume in the grid
-            z: The z-location of the volume in the grid
-
-        Returns:
-            x, y, z: the x, y and z coordinates of the source as lists
-
-        """
-
-        # if list-indices were chosen:
-        if isinstance(x, list) and isinstance(y, list) and isinstance(z, list):
-            if len(x) != len(y) or len(y) != len(z) or len(z) != len(x):
-                raise IndexError(
-                    "sources require grid to be indexed with slices or equal length list-indices"
-                )
-            return x, y, z
-
-        # if a combination of list-indices and slices were chosen,
-        # convert the list-indices to slices.
-        # TODO: maybe issue a warning here?
-        if isinstance(x, list):
-            x = slice(x[0], x[-1], None)
-        if isinstance(y, list):
-            y = slice(y[0], y[-1], None)
-        if isinstance(z, list):
-            z = slice(z[0], z[-1], None)
-
-        # if we get here, we can assume slices:
-        x0 = x.start if x.start is not None else 0
-        y0 = y.start if y.start is not None else 0
-        z0 = z.start if z.start is not None else 0
-        x1 = x.stop if x.stop is not None else self.grid.Nx
-        y1 = y.stop if y.stop is not None else self.grid.Ny
-        z1 = z.stop if z.stop is not None else self.grid.Nz
-
-        # we can now convert these coordinates into index lists
-        x = [v.item() for v in bd.arange(x0, x1 + 1)]
-        y = [v.item() for v in bd.arange(y0, y1 + 1)]
-        z = [v.item() for v in bd.arange(z0, z1 + 1)]
-        return x, y, z
+        if self.name is not None:
+            setattr(grid, self.name, self)
+        grid.detectors.append(self)
 
     def detect_E(self):
         """ detect the electric field at a certain location in the grid """
@@ -439,30 +517,35 @@ class CurrentDetector:
 
         """
 
-        # [Luebbers 1996 1992]
-        # /sqrt(mu_0)s removed!
-
-        # option for unit factor here? Units will get very complicated otherwise
-
+        for index, extent in zip((px, py, pz), self.grid.shape):
+            if index < (1 if extent > 1 else 0) or index >= extent:
+                raise ValueError("Current loop requires one preceding cell along each active axis")
+        wx,wy = self.grid.grid_spacing_x,self.grid.grid_spacing_y
+        if self.grid.nonuniform:
+            wx,wy = float(self.grid.dual_widths[0][px]),float(self.grid.dual_widths[1][py])
         current_vector_1 = (
                                    (self.grid.H[px, py - 1, pz, X]) - (self.grid.H[px, py, pz, X])
-                           ) * self.grid.grid_spacing
+                           ) * wx
         current_vector_2 = (
                                    (self.grid.H[px, py, pz, Y]) - (self.grid.H[px - 1, py, pz, Y])
-                           ) * self.grid.grid_spacing
+                           ) * wy
 
         current_1 = current_vector_1 + current_vector_2
         # current_1 = float(current.cpu())
 
         current_vector_1 = (
                                    (self.grid.H[px, py - 1, pz - 1, X]) - (self.grid.H[px, py, pz - 1, X])
-                           ) * self.grid.grid_spacing
-        current_vector_2 += (
+                           ) * wx
+        current_vector_2 = (
                                     (self.grid.H[px, py, pz - 1, Y]) - (self.grid.H[px - 1, py, pz - 1, Y])
-                            ) * self.grid.grid_spacing
+                            ) * wy
         # current_2 = float(current_2.cpu())
         current_2 = current_vector_1 + current_vector_2
 
+        if self.grid.nonuniform:
+            h = self.grid.cell_widths[2]
+            f = float(h[pz-1]/(h[pz]+h[pz-1]))
+            return f*current_1 + (1.-f)*current_2
         I = (current_1 + current_2) / 2.0
 
         return I

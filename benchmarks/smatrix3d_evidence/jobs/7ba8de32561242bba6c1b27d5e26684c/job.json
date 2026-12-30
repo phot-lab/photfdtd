@@ -1,0 +1,1 @@
+{"id":"7ba8de32561242bba6c1b27d5e26684c","name":"S · shift","created":1798425430.5155745,"status":"completed","step":2300,"steps":2300,"elapsed_s":13.421,"min_available_mib":1499,"pause_count":0,"backend":"numpy","error":null,"estimated_mib":277,"initial_available_mib":1678,"memory_confirmed":false,"kind":"smatrix","ports":2}

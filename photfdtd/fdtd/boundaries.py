@@ -11,6 +11,7 @@ Available Boundaries:
 # typing
 from .typing_ import Tensorlike, ListOrSlice, IntOrSlice
 from . import constants as const
+import math
 # relative
 from .grid import Grid
 from .backend import backend as bd
@@ -44,20 +45,40 @@ class Boundary:
             index the grid and assign to it:
             grid[0,:,:] = Boundary(name="boundary_name")
         """
+        if self.grid is not None:
+            raise ValueError("This boundary has already been registered")
+        if self.name is not None and hasattr(grid, self.name):
+            raise ValueError(f"The grid already has an attribute with name {self.name}")
+        self.x, self.y, self.z = (self._handle_slice(key) for key in (x, y, z))
         self.grid = grid
-        self.grid.boundaries.append(self)
-        self.x = self._handle_slice(x)
-        self.y = self._handle_slice(y)
-        self.z = self._handle_slice(z)
-
-        #Put into unique_name_check function?
+        grid._open_axes = None
+        grid._faces_prepared = False
+        grid.boundaries.append(self)
         if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                raise ValueError(
-                    f"The grid already has an attribute with name {self.name}"
-                )
+            setattr(grid, self.name, self)
+
+    def _attach(self, grid, region, cls, names, width=None):
+        """Validate both faces and prepare histories before publishing a wall."""
+        for name in names:
+            if hasattr(grid, name) or name == self.name:
+                raise AttributeError(f"grid already has a boundary at {name}")
+        if self.grid is not None:
+            raise ValueError("This boundary has already been registered")
+        saved, original = vars(self).copy(), type(self)
+        self.__class__ = cls
+        try:
+            if width is not None:
+                self.grid = grid
+                self._calculate_parameters(thickness=width)
+                self.grid = None
+            Boundary._register_grid(self, grid, *region)
+        except Exception:
+            self.__class__ = original
+            vars(self).clear()
+            vars(self).update(saved)
+            raise
+        for name in names:
+            setattr(grid, name, self)
 
     def _handle_slice(self, s: ListOrSlice) -> IntOrSlice:
         if isinstance(s, list):
@@ -145,35 +166,27 @@ class PeriodicBoundary(Boundary):
     def _register_grid(
         self, grid: Grid, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
     ):
-        super()._register_grid(grid=grid, x=x, y=y, z=z)
-
-        if self.x == 0 or self.x == -1:
-            self.__class__ = _PeriodicBoundaryX  # subclass of PeriodicBoundary
-            if hasattr(grid, "_xlow_boundary") or hasattr(grid, "_xhigh_boundary"):
-                raise AttributeError("grid already has an xlow/xhigh boundary!")
-            setattr(grid, "_xlow_boundary", self)
-            setattr(grid, "_xhigh_boundary", self)
-        elif self.y == 0 or self.y == -1:
-            self.__class__ = _PeriodicBoundaryY  # subclass of PeriodicBoundary
-            if hasattr(grid, "_ylow_boundary") or hasattr(grid, "_yhigh_boundary"):
-                raise AttributeError("grid already has an ylow/yhigh boundary!")
-            setattr(grid, "_ylow_boundary", self)
-            setattr(grid, "_yhigh_boundary", self)
-        elif self.z == 0 or self.z == -1:
-            self.__class__ = _PeriodicBoundaryZ  # subclass of PeriodicBoundary
-            if hasattr(grid, "_zlow_boundary") or hasattr(grid, "_zhigh_boundary"):
-                raise AttributeError("grid already has an zlow/zhigh boundary!")
-            setattr(grid, "_zlow_boundary", self)
-            setattr(grid, "_zhigh_boundary", self)
-        else:
-            raise IndexError(
-                "A periodic boundary should be placed at the boundary of the "
-                "grid using a single index (either 0 or -1)"
-            )
+        region = x, y, z
+        axes = []
+        for axis, (key, n) in enumerate(zip(region, grid.shape)):
+            if isinstance(key, slice) and key.indices(n) == (0, n, 1):
+                continue
+            if n <= 1 or self._handle_slice(key) not in (0, -1, n - 1):
+                raise IndexError("Use an outer active face for a periodic boundary")
+            axes.append(axis)
+        if len(axes) != 1:
+            raise IndexError("A periodic boundary must specify one complete face")
+        axis = axes[0]
+        if grid.nonuniform:
+            grid.local_spacing(axis,0,grid.shape[axis])
+        names = [f"_{'xyz'[axis]}{side}_boundary" for side in ("low", "high")]
+        cls = (_PeriodicBoundaryX, _PeriodicBoundaryY, _PeriodicBoundaryZ)[axis]
+        self._attach(grid, region, cls, names)
 
 
 # Periodic Boundaries in the X-direction
 class _PeriodicBoundaryX(PeriodicBoundary):
+    axis = 0
     def update_E(self):
         """ Update electric field such that periodic boundary conditions in the
         X-direction apply """
@@ -187,6 +200,7 @@ class _PeriodicBoundaryX(PeriodicBoundary):
 
 # Periodic Boundaries in the Y-direction
 class _PeriodicBoundaryY(PeriodicBoundary):
+    axis = 1
     def update_E(self):
         """ Update electric field such that periodic boundary conditions in the
         Y-direction apply """
@@ -200,6 +214,7 @@ class _PeriodicBoundaryY(PeriodicBoundary):
 
 # Periodic Boundaries in the Z-direction
 class _PeriodicBoundaryZ(PeriodicBoundary):
+    axis = 2
     def update_E(self):
         """ Update electric field such that periodic boundary conditions in the
         Z-direction apply """
@@ -241,6 +256,8 @@ class PML(Boundary):
         self.k = 1.0
         self.thickness = 0
 
+        if not math.isfinite(a) or a <= 0:
+            raise ValueError("PML damping parameter a must be finite and positive")
         self.a = a
 
     def _sigma(self, vect: Tensorlike):
@@ -251,66 +268,29 @@ class PML(Boundary):
         self, grid: Grid, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
     ):
 
-        super()._register_grid(grid=grid, x=x, y=y, z=z)
-
-        if (
-            (self.x.start is None or self.x.start == 0)
-            and (self.x.stop is not None)
-            and (self.x.stop > 0)
-        ):
-            self.__class__ = _PMLXlow
-            if hasattr(grid, "_xlow_boundary"):
-                raise AttributeError("grid already has an xlow boundary!")
-            setattr(grid, "_xlow_boundary", self)
-            self._calculate_parameters(thickness=self.x.stop)
-        elif (
-            (self.x.start is not None) and (self.x.stop is None) and (self.x.start < 0)
-        ):
-            self.__class__ = _PMLXhigh
-            if hasattr(grid, "_xhigh_boundary"):
-                raise AttributeError("grid already has an xhigh boundary!")
-            setattr(grid, "_xhigh_boundary", self)
-            self._calculate_parameters(thickness=-self.x.start)
-        elif (
-            (self.y.start is None or self.y.start == 0)
-            and (self.y.stop is not None)
-            and (self.y.stop > 0)
-        ):
-            self.__class__ = _PMLYlow
-            if hasattr(grid, "_ylow_boundary"):
-                raise AttributeError("grid already has an ylow boundary!")
-            setattr(grid, "_ylow_boundary", self)
-            self._calculate_parameters(thickness=self.y.stop)
-        elif (
-            (self.y.start is not None) and (self.y.stop is None) and (self.y.start < 0)
-        ):
-            self.__class__ = _PMLYhigh
-            if hasattr(grid, "_yhigh_boundary"):
-                raise AttributeError("grid already has an yhigh boundary!")
-            setattr(grid, "_yhigh_boundary", self)
-            self._calculate_parameters(thickness=-self.y.start)
-        elif (
-            (self.z.start is None or self.z.start == 0)
-            and (self.z.stop is not None)
-            and (self.z.stop > 0)
-        ):
-            self.__class__ = _PMLZlow
-            if hasattr(grid, "_zlow_boundary"):
-                raise AttributeError("grid already has an zlow boundary!")
-            setattr(grid, "_zlow_boundary", self)
-            self._calculate_parameters(thickness=self.z.stop)
-        elif (
-            (self.z.start is not None) and (self.z.stop is None) and (self.z.start < 0)
-        ):
-            self.__class__ = _PMLZhigh
-            if hasattr(grid, "_zhigh_boundary"):
-                raise AttributeError("grid already has an zhigh boundary!")
-            setattr(grid, "_zhigh_boundary", self)
-            self._calculate_parameters(thickness=-self.z.start)
-        else:
-            raise IndexError(
-                "not a valid slice for a PML. Make sure the slice is at the border of the PML"
-            )
+        region = x, y, z
+        faces = []
+        for axis, (key, n) in enumerate(zip(region, grid.shape)):
+            if not isinstance(key, slice) or key.step not in (None, 1):
+                raise ValueError("PML requires contiguous boundary slices")
+            start, stop, _ = key.indices(n)
+            if (start, stop) == (0, n):
+                continue
+            if start >= stop or (start != 0 and stop != n):
+                raise ValueError("PML slice must start or end at the grid edge")
+            faces.append((axis, stop == n, stop - start))
+        if len(faces) != 1:
+            raise ValueError("PML must cover one complete outer face")
+        axis, high, width = faces[0]
+        low_name, high_name = (f"_{'xyz'[axis]}{side}_boundary" for side in ("low", "high"))
+        name, other = (high_name, low_name) if high else (low_name, high_name)
+        opposite = getattr(grid, other, None)
+        if width < 2 or width + getattr(opposite, "thickness", 0) >= grid.shape[axis]:
+            raise ValueError("PML needs at least two layers and must leave an interior cell")
+        n = grid.shape[axis]
+        self._spacing = grid.local_spacing(axis,n-width-1 if high else 0,n if high else width+1)
+        cls = ((_PMLXlow, _PMLXhigh), (_PMLYlow, _PMLYhigh), (_PMLZlow, _PMLZhigh))[axis][high]
+        self._attach(grid, region, cls, [name], width)
 
     def _handle_slice(self, s: ListOrSlice) -> slice:
         if isinstance(s, list):
@@ -344,14 +324,7 @@ class PML(Boundary):
         else:
             self._sigmaE[:] = self._sigma(bd.arange(thickness - 0.5, -0.5, -1.0))
             self._sigmaH[:-1] = self._sigma(bd.arange(thickness - 1.0, 0, -1.0))
-        mirror = getattr(self.grid, "_symmetry", None)
-        if mirror and self.axis in mirror.pec:
-            # A PEC-terminated pair uses an unstretched E plane at each
-            # interior interface. The high face lacks a backward H neighbour
-            # there in the local stencil, so both interfaces use sigma_E = 0.
-            self._sigmaE[0 if self.high else -1] = 0
-        self._bE, self._cE = self._coefficients(self._sigmaE)
-        self._bH, self._cH = self._coefficients(self._sigmaH)
+        self._set_coefficients()
 
         # For a single face c is zero along both tangents. Only the two
         # normal derivatives survive in curl. Store their signed contributions
@@ -359,8 +332,14 @@ class PML(Boundary):
         self._phi_E = bd.zeros((*self.shape, 2), dtype=self.grid.E.dtype)
         self._phi_H = bd.zeros((*self.shape, 2), dtype=self.grid.H.dtype)
 
+    def _set_coefficients(self):
+        self._bE, self._cE = self._coefficients(self._sigmaE)
+        self._bH, self._cH = self._coefficients(self._sigmaH)
+
     def _coefficients(self, sigma):
-        decay = bd.exp(-(sigma / self.k + self.a) * self.grid.courant_number)
+        step = getattr(self,"_spacing",getattr(self.grid,"grid_spacing_"+"xyz"[self.axis]))
+        factor = const.c * self.grid.time_step / step
+        decay = bd.exp(-(sigma / self.k + self.a) * factor)
         weight = (decay - 1.0) * sigma / (sigma * self.k + self.a * self.k ** 2)
         return decay, weight
 
@@ -379,12 +358,17 @@ class PML(Boundary):
         return values.reshape(tuple(shape))
 
     def _update_phi(self, field, phi, decay, weight, electric):
-        field = field[self.loc]
         upper = self._section(1, None)
         lower = self._section(None, -1)
         target = upper if electric else lower
-        spacing = (self.grid.grid_spacing_x, self.grid.grid_spacing_y,
-                   self.grid.grid_spacing_z)[self.axis]
+        if electric and self.high:
+            # A backward difference at the high-side entrance uses the
+            # neighbour immediately outside the local PML allocation.
+            field = field[self._section(-self.thickness - 1, None)]
+            target = self._section(None, None)
+        else:
+            field = field[self.loc]
+        spacing = getattr(self,"_spacing",getattr(self.grid,"grid_spacing_"+"xyz"[self.axis]))
         u, v = self._tangents
         phi *= self._profile(decay)[..., None]
         coeff = self._profile(weight)[target]
@@ -398,11 +382,18 @@ class PML(Boundary):
         self._update_phi(self.grid.E, self._phi_H, self._bH, self._cH, electric=False)
 
     def _apply_phi(self, field, phi, scale):
-        # Preserve the original use of inverse permittivity for both fields.
-        material = self.grid.inverse_permittivity[self.loc]
+        # A split derivative always uses the coefficient of its parent curl.
+        if field is self.grid.H:
+            material = self.grid._inverse_permeability
+        else:
+            material = self.grid.inverse_permittivity
+        scalar = material.shape == (1,)
+        if not scalar:
+            material = material[self.loc]
         local = field[self.loc]
         for index, component in enumerate(self._tangents):
-            local[..., component] += scale * material[..., component] * phi[..., index]
+            coefficient = material[0] if scalar else material[..., component]
+            local[..., component] += scale * coefficient * phi[..., index]
 
     def update_E(self):
         self._apply_phi(self.grid.E, self._phi_E, const.c * self.grid.time_step)
@@ -498,26 +489,17 @@ def DomainBorderPML(grid, border_cells=5):
     This is a convenience function to add such a layer to an existing grid.
     Caution: Alters grid in-place.
     '''
-    # Doesn't return anything, unlike other .boundaries functions - is that breaking the API?
-    # There might be a more straightforward numpy slicing solution...
-    # maybe with
-    # raw = bd.pad(raw, [(pcb.pml_cells, pcb.pml_cells), (pcb.pml_cells, pcb.pml_cells),
-    #    (pcb.pml_cells, pcb.pml_cells)], mode='constant') and then indexing the grid by that?
-
-    if(grid.Nx < border_cells*2 or grid.Ny < border_cells*2 or grid.Nz < border_cells*2):
-        raise IndexError("PML border_cells larger than domain!")
-
-    #overly-complicated slicing doesn't overlap,
-    #haven't checked if that's important
-
-    #top and bottom
-    grid[:, : ,0:border_cells] = PML()
-    grid[:, : ,-border_cells:] = PML()
-
-    #left and right
-    grid[0:border_cells, :, border_cells:-border_cells] = PML()
-    grid[-border_cells:, :, border_cells:-border_cells] = PML()
-
-    #front and back
-    grid[border_cells:-border_cells, 0:border_cells, border_cells:-border_cells] = PML()
-    grid[border_cells:-border_cells, -border_cells:, border_cells:-border_cells] = PML()
+    active = [i for i, n in enumerate(grid.shape) if n > 1]
+    if not isinstance(border_cells, int) or border_cells < 2:
+        raise ValueError("PML needs at least two layers")
+    if any(grid.shape[i] <= 2 * border_cells for i in active):
+        raise IndexError("PML must leave an interior cell")
+    if any(hasattr(grid, f"_{'xyz'[i]}{side}_boundary")
+           for i in active for side in ("low", "high")):
+        raise ValueError("A boundary already occupies a requested PML face")
+    # Each normal derivative owns a separate memory variable at corners.
+    for axis in active:
+        for side in (slice(None, border_cells), slice(-border_cells, None)):
+            region = [slice(None)] * 3
+            region[axis] = side
+            grid[tuple(region)] = PML()

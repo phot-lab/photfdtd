@@ -7,56 +7,71 @@ from photfdtd.fdtd import constants
 from .solve import solve
 
 
-def calculate_s(vect, k0=None, n=1, sigmaE_max=None):
-    """Complex stretch for the staggered electric and magnetic PML grids."""
-    omega = constants.c * k0
-    distance = np.max(np.abs(vect))
+def calculate_s(vect, k0=None, n=1, sigmaE_max=None, *, thickness=None):
+    """Stretch for exp(iβs−iωt). Both staggered grids share the same physical wall."""
+    depth = np.abs(np.asarray(vect, dtype=float))
+    distance = float(depth.max() if thickness is None else thickness)
+    n = float(n)
+    if not (distance > 0 and k0 > 0 and n > 0):
+        raise ValueError("PML thickness, vacuum wavenumber and background must be positive")
     if sigmaE_max is None:
-        sigmaE_max = 1.5 * constants.eps0 * constants.c * n * math.log(1 / 1e-10) / distance
-    sigmaE = sigmaE_max * (vect / distance) ** 2
-    return 1 - 1j * sigmaE / (omega * constants.eps0 * n ** 2)
+        sigmaE_max = 1.5 * constants.eps0 * constants.c * n * math.log(1e10) / distance
+    sigmaE = sigmaE_max * (depth / distance)**2
+    return 1 + 1j * sigmaE / (constants.c*k0*constants.eps0*n**2)
 
 
 def _derivatives(nx, ny, spacing, k0, background, dtype, low, high, *, along_x):
-    """Build both staggered derivatives directly from one-dimensional profiles."""
-    length = nx if along_x else ny
-    stride = 1 if along_x else nx
-    forward = np.full(length, 1 / spacing, dtype=dtype)
-    backward = forward.copy()
-    for (boundary, width), reverse in ((low, False), (high, True)):
-        if boundary != "pml":
-            continue
-        if width is None or not 0 < width <= length:
-            raise ValueError(f"PML width must be between 1 and {length} cells")
-        depth = np.arange(width, 0, -1, dtype=float)
-        if reverse:
-            depth = depth[::-1]
-        region = slice(-width, None) if reverse else slice(0, width)
-        forward[region] *= 1 / calculate_s((depth - 0.5) * spacing, k0, background)
-        backward[region] *= 1 / calculate_s(depth * spacing, k0, background)
+    """Staggered 1-D derivatives, lifted to a Fortran-ordered 2-D plane.
 
-    # Fortran flattening makes x the unit-stride direction. Preserve the
-    # original stencil at row boundaries and use the *row* weight on both
-    # diagonals of each derivative, including its backward half-step.
-    if along_x:
-        forward = np.tile(forward, ny)
-        backward = np.tile(backward, ny)
-    else:
-        forward = np.repeat(forward, nx)
-        backward = np.repeat(backward, nx)
-    shape = (nx * ny, nx * ny)
-    plus = sps.diags((-forward, forward[:-stride]), (0, stride), shape=shape, format="csr")
-    minus = sps.diags((backward, -backward[stride:]), (0, -stride), shape=shape, format="csc")
-    return plus, minus
+    Zero truncation uses an exterior zero on the high forward and low
+    backward stencil. Periodic walls pair only points on the same grid row.
+    """
+    length = nx if along_x else ny
+    walls = [side[0] for side in (low, high)]
+    if any(b not in (None, "zero", "periodic", "pml") for b in walls):
+        raise ValueError("Boundary must be zero, paired periodic or pml")
+    if walls.count("periodic") == 1:
+        raise ValueError("Both ends of a periodic dimension must be periodic")
+    widths = [w if b == "pml" else 0 for b,w in (low,high)]
+    for b,w in zip(walls, widths):
+        if b == "pml" and (isinstance(w,bool) or not isinstance(w,(int,np.integer)) or w <= 0):
+            raise ValueError("PML width must be a positive integer number of cells")
+    if sum(widths) >= length:
+        raise ValueError("PML walls must leave a nonempty interior")
+    if length == 1:
+        blank = sps.csr_matrix((nx*ny,nx*ny),dtype=dtype)
+        return blank, blank.tocsc()
+    plus = sps.diags((-np.ones(length),np.ones(length-1)),(0,1),
+                     dtype=dtype,format="csr") / spacing
+    if walls[0] == "periodic":
+        plus += sps.csr_matrix(([1/spacing],([length-1],[0])),shape=plus.shape,dtype=dtype)
+    minus = -plus.T
+    if sum(widths):
+        positions = np.arange(length, dtype=float)
+        def scale(offset):
+            coeff = np.ones(length,dtype=dtype)
+            for high_side,width in enumerate(widths):
+                if not width:
+                    continue
+                t = positions+offset
+                depth = t-(length-width) if high_side else width-t
+                active = depth > 0
+                coeff[active] = 1/calculate_s(depth[active]*spacing,k0,background,
+                                               thickness=width*spacing)
+            return sps.diags(coeff)
+        plus = scale(.5) @ plus
+        minus = scale(0.) @ minus
+
+    def lift(d, fmt):
+        if along_x:
+            return sps.kron(sps.eye(ny),d,format=fmt)
+        return sps.kron(d,sps.eye(nx),format=fmt)
+    return lift(plus,"csr"), lift(minus,"csc")
 
 
 def _permittivity(component, dtype, *, inverse=False):
-    # Match scalar n[i,j] ** 2 promotion, including NumPy 1.x float16 input.
-    power_dtype = np.asarray(component[0, 0] ** 2).dtype
-    values = np.square(component.ravel(order="F"), dtype=power_dtype)
-    if inverse:
-        values = 1.0 / values
-    return sps.diags(values, format="csr", dtype=dtype)
+    values = np.square(component.ravel(order="F"), dtype=dtype)
+    return sps.diags(1./values if inverse else values, format="csr", dtype=dtype)
 
 
 def eigen_build(k0, n, dx, dy, x_boundary_low=None, y_boundary_low=None, x_thickness_low=0, y_thickness_low=0,
@@ -64,6 +79,9 @@ def eigen_build(k0, n, dx, dy, x_boundary_low=None, y_boundary_low=None, x_thick
                 background_index=1):
     """Assemble the transverse Maxwell operator and field reconstruction matrices."""
     n = np.asarray(n)
+    if (n.ndim != 3 or n.shape[2] != 3 or min(n.shape) == 0 or not np.isfinite(n).all()
+            or np.any(n == 0) or not all(np.isfinite(v) and v > 0 for v in (k0,dx,dy))):
+        raise ValueError("Expected finite nonzero n[nx,ny,3] and positive finite k0, dx, dy")
     nx, ny, _ = n.shape
     x_low = (x_boundary_low, x_thickness_low)
     x_high = (x_boundary_high, x_thickness_high)
@@ -72,45 +90,19 @@ def eigen_build(k0, n, dx, dy, x_boundary_low=None, y_boundary_low=None, x_thick
     has_pml = any(side[0] == "pml" for side in (x_low, x_high, y_low, y_high))
     dtype = np.complex128 if has_pml or np.iscomplexobj(n) else np.float64
 
-    # Solve supplies a transposed cross section, so the physical x and y
-    # boundaries select the second and first matrix coordinates respectively.
-    Ax, Cx = _derivatives(nx, ny, dx, k0, background_index, dtype, y_low, y_high, along_x=True)
-    Ay, Cy = _derivatives(nx, ny, dy, k0, background_index, dtype, x_low, x_high, along_x=False)
+    Ax, Cx = _derivatives(nx, ny, dx, k0, background_index, dtype, x_low, x_high, along_x=True)
+    Ay, Cy = _derivatives(nx, ny, dy, k0, background_index, dtype, y_low, y_high, along_x=False)
     epsx = _permittivity(n[..., 0], dtype)
     epsy = _permittivity(n[..., 1], dtype)
     epszi = _permittivity(n[..., 2], dtype, inverse=True)
-
-    # The fourth-order products in the block expansion cancel up to
-    # [Cx, Cy]. Retain this commutator exactly, including at PML seams.
-    k2 = k0 ** 2
-    xz = Ax @ epszi
-    yz = Ay @ epszi
-    Pxx = k2 * epsx + Cy @ Ay + xz @ Cx @ epsx
-    # NumPy 2 can keep scalar powers and reciprocals in half/single
-    # precision. Preserve the original products when epszi * epsz differs
-    # from unity by more than double-precision roundoff.
-    if np.asarray(n[0, 0, 2] ** 2).dtype in (np.float16, np.float32, np.complex64):
-        Pxy = xz @ Cy @ epsy - Cy @ Ax
-        Pyx = yz @ Cx @ epsx - Cx @ Ay
-    else:
-        # Form the material jump first. Uniform isotropic regions cancel
-        # exactly, leaving only the boundary commutator.
-        epsz = _permittivity(n[..., 2], dtype)
-        Pxy = xz @ (Cy @ epsy - epsz @ Cy) + (Ax @ Cy - Cy @ Ax)
-        Pyx = yz @ (Cx @ epsx - epsz @ Cx) + (Ay @ Cx - Cx @ Ay)
-        del epsz
-    Pyy = k2 * epsy + Cx @ Ax + yz @ Cy @ epsy
-    if has_pml:
-        # Without PML both backward differences are polynomials in the
-        # same shift. With stretching, the row weights can break commutation.
-        commutator = (Cx @ Cy - Cy @ Cx) / k2
-        if commutator.nnz:
-            x_correct = xz @ commutator
-            y_correct = yz @ commutator
-            Pxx += x_correct @ Ay
-            Pxy -= x_correct @ Ax
-            Pyx += y_correct @ Ay
-            Pyy -= y_correct @ Ax
+    epsz = _permittivity(n[..., 2], dtype)
+    # Operators on distinct axes commute, including a separable PML.
+    # Form material jumps first to leave constant media exactly uncoupled.
+    xz, yz = Ax @ epszi, Ay @ epszi
+    Pxx = k0**2*epsx + Cy @ Ay + xz @ Cx @ epsx
+    Pyy = k0**2*epsy + Cx @ Ax + yz @ Cy @ epsy
+    Pxy = xz @ (Cy @ epsy - epsz @ Cy)
+    Pyx = yz @ (Cx @ epsx - epsz @ Cx)
     operator = sps.bmat([[Pxx, Pxy], [Pyx, Pyy]], format="csr")
     if has_pml:
         operator._photfdtd_shape = (ny, nx)

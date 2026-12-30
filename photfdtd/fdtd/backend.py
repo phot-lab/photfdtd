@@ -24,16 +24,27 @@ The ``cuda`` backends are only available for computers with a GPU.
 For real, contiguous CUDA fields, the time step uses fused kernels when
 NVRTC is available. Set PHOTFDTD_CUDA=0 to use ordinary PyTorch operations.
 CUDA grids use exact 16-bit inverse-permittivity IDs for up to 65536 unique
-coefficient triples. Reading grid.inverse_permittivity expands writable
-storage. Read grid.inverse_permittivity_region(index) for a compact slice.
+coefficient triples. Uniform material axes share one cross-section. Object
+registration stores Boolean priority masks. Reading grid.inverse_permittivity
+or grid.priority expands the corresponding writable floating-point array.
+Read grid.inverse_permittivity_region(index) for a compact slice.
 Set PHOTFDTD_CUDA_MATERIALS=0 before grid construction for dense storage.
 Pure PML half-steps use CUDA graphs. Set PHOTFDTD_CUDA_GRAPH=0 to disable.
 Fused PEC/mirror planes and mirrored line/block sampling run automatically.
 Set PHOTFDTD_CUDA_MIRROR=0 to compare with the PyTorch mirror operations.
-For large bandwidth-limited grids, PHOTFDTD_CUDA_PML=fused also applies
-the PML corrections inside the Yee kernel. The default launches each face
-separately. The fused option requires x/y/z, low-before-high face order,
-allowing omitted faces. Mixed periodic or reordered faces use separate launches.
+Grids with at least 8 million cells and all axes at least 64 cells fuse PML
+corrections into the Yee kernel by default. This requires x/y/z, low-before-high
+face order, allowing omitted faces. Mixed periodic or reordered faces use
+separate launches. PHOTFDTD_CUDA_PML=fused requests fusion on smaller domains.
+PHOTFDTD_CUDA_PML=0 requests separate launches. Both settings disable automatic
+slab selection.
+
+Large FP32 grids can also interleave E and H in X slabs sized for device L2.
+This requires built-in point or line sources confined to at most a quarter
+of the X span (or no source), standard line/block probes, no symmetry or
+periodicity and CUDA graphs enabled. PHOTFDTD_CUDA_SLAB=0 disables slabs.
+A positive integer explicitly requests that many planes per slab, overriding
+the PML and size preferences. Unsupported configurations use normal half-steps.
 PHOTFDTD_CUDA_LAYOUT=soa selects experimental component-major CUDA fields
 for benchmarking. The public shape remains (Nx, Ny, Nz, 3), with noncontiguous
 strides in this mode. The standard interleaved layout is the default.
@@ -213,12 +224,11 @@ class NumpyBackend(Backend):
     @staticmethod
     def sum(x, axis=None, **kwargs):
         """sum elements in array with axis support"""
-        if isinstance(x, numpy.ndarray):
-            return numpy.sum(x, axis=axis)
-        elif hasattr(x, 'sum'):  # PyTorch tensor
-            return x.sum(dim=axis)
-        else:
-            return numpy.sum(numpy.asarray(x), axis=axis)
+        if hasattr(x, 'detach'):
+            if 'keepdims' in kwargs:
+                kwargs['keepdim'] = kwargs.pop('keepdims')
+            return x.sum(dim=axis, **kwargs)
+        return numpy.sum(x, axis=axis, **kwargs)
     """ sum elements in array """
 
     min = staticmethod(numpy.min)
@@ -439,7 +449,9 @@ def _load_torch():
         def sum(x, axis=None, **kwargs):
             """sum elements in array with axis support"""
             # 将 axis 参数转换为 PyTorch 的 dim 参数
-            if axis is not None:
+            if 'keepdims' in kwargs:
+                kwargs['keepdim'] = kwargs.pop('keepdims')
+            if axis is not None or 'keepdim' in kwargs:
                 kwargs['dim'] = axis
             return torch.sum(x, **kwargs)
         """ sum elements in array """

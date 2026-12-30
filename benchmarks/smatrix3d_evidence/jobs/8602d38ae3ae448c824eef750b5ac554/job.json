@@ -1,0 +1,1 @@
+{"id":"8602d38ae3ae448c824eef750b5ac554","name":"S · finer","created":1798425617.4080925,"status":"completed","step":4600,"steps":4600,"elapsed_s":233.235,"min_available_mib":575,"pause_count":2,"backend":"numpy","error":null,"estimated_mib":400,"initial_available_mib":1250,"memory_confirmed":false,"kind":"smatrix","ports":2}

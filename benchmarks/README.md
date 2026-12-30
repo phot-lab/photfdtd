@@ -550,3 +550,167 @@ foreach ($case in $cases) {
     }
 }
 ```
+
+## 第五轮实测（大规模三维波导）
+
+对照版本为 `28891b1`。沿用前述 RTX 4060 Laptop GPU、PyTorch 与单线程 CPU 环境。每次仅运行一个求解器。CPU 可用内存使用操作系统的物理可用值，在 1000 MiB 以下暂停，超过 1150 MiB 后恢复。为适应主机后台负载，后续测试在 900 MiB 暂停、1050 MiB 恢复，采样间隔约 5 ms。波导模型从建网到最后一个计时段如遇暂停，整次重新建网。以下命令只复现计算负载。
+
+### 计算负载与验收
+
+`benchmarks/cuda_guide.py` 建立各轴等长的三维计算域，网格间距 20 nm，六面 PML 各 8 格。硅芯沿 x 方向贯穿计算域，截面 500 × 220 nm，共 25 × 11 格。芯层和包层折射率分别为 3.476 和 1.444。在 x 索引 12 的波导中心放置 z 偏振点源，按 1550 nm 连续波设置周期。该模型用于求解器性能和同精度回归，128 步尚不足以估计波导的稳态传输。
+
+每项预热 8 步，随后执行 3 组各 40 步，在各组前后同步 CUDA。每步耗时取三组中位数，吞吐量按整个计算域格点数乘步数除以同步耗时计算，包含 PML 和源，单位为百万格点更新每秒（MC/s）。结果导出和数值校验在计时之外进行。
+
+- 峰值分配量和保留量取自 PyTorch CUDA 分配器，从建网前重置至完成 128 步。保留量包括分配器缓存。
+- WDDM 专用显存由 Windows 的 GPU Process Memory 计数器按进程 ID 汇总，在最后一次 CUDA 同步后读取，包含驱动和运行时资源。该读数是时点值。NVML 记录整卡显存，含桌面及其他进程，不用于计算单个模型的显存收益。
+- 完整 E、H 以 x、y、z、分量顺序逐块计算 SHA-256，检查有限性与非零响应，并与 `28891b1` 同精度基线对照。每次只将约 4 MiB 场数据传至主机，避免复制整个三维域。
+
+### 硅条形波导
+
+下表对比冻结版本与本轮默认设置，均使用交错场分量。MC/s 以网格总格点数计。显存两列均为 PyTorch CUDA 分配器读数，单位 MiB。
+
+| 网格 | 精度 | 基线 → 本轮 ms/步 | 本轮 MC/s | 加速 | 峰值分配 MiB | 峰值保留 MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 200³ | FP32 | 3.607 → 2.772 | 2886 | 1.30× | 260.4 → 214.0 | 276 → 228 |
+| 200³ | FP64 | 7.048 → 6.206 | 1289 | 1.14× | 506.1 → 428.2 | 510 → 432 |
+| 300³ | FP32 | 11.400 → 6.680 | 4042 | 1.71× | 839.0 → 684.3 | 860 → 704 |
+| 300³ | FP64 | 21.825 → 19.347 | 1396 | 1.13× | 1625.9 → 1368.2 | 1642 → 1384 |
+
+四项与基线的 E、H 全场摘要逐位一致。本轮 WDDM 进程专用显存按表中顺序为 336.8、540.8、812.8、1492.8 MiB。200³ FP32 三组耗时范围为 2.139–3.074 ms/步，300³ FP32 为 6.662–6.733 ms/步，测量波动随负载和网格而异。
+
+### 分离数据布局与 PML 更新的影响
+
+以下四列均使用 `28891b1`，固定波导、源、网格、时间步数与精度。每项计量 ms/步。AoS 表示同一格点三分量相邻，SoA 表示各分量连续存储。每一行都以 AoS 分面为参考，其他三项逐位一致。
+
+| 网格 | 精度 | AoS 分面 | AoS 融合 | SoA 分面 | SoA 融合 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 200³ | FP32 | 3.607 | 3.432 | 3.427 | 3.355 |
+| 200³ | FP64 | 7.048 | 6.155 | 7.005 | 5.972 |
+| 300³ | FP32 | 11.400 | 10.300 | 12.777 | 10.711 |
+| 300³ | FP64 | 21.825 | 18.722 | 21.201 | 18.629 |
+
+### 非贯穿介质与完整初场
+
+`--geometry blocks` 使用真空背景、六面 8 格 PML、两块相对介电常数分别为 3 和 4 的部分重叠介质，重叠区由第二块覆盖。两块介质在 x、y、z 三个方向上均有限，无法用单个横截面表示。用种子 42 在整个 E、H 域初始化标准正态分布，包括 PML 棱和角。无持续激励。此项检验全域材料访问和数值等价性。
+
+| 网格 | 精度 | 基线 → 本轮 ms/步 | 本轮 MC/s | 加速 | 峰值分配 MiB | 峰值保留 MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 300³ | FP32 | 11.264 → 7.032 | 3839 | 1.60× | 842.4 → 765.4 | 860 → 782 |
+| 300³ | FP64 | 21.336 → 21.028 | 1284 | 1.01× | 1627.9 → 1447.9 | 1662 → 1482 |
+
+两项均与基线逐位一致。FP64 的单步差异仅约 1.4%，与测量波动相近。新版本的 WDDM 进程专用显存分别为 890.8 和 1590.8 MiB。
+
+### 复现与路径核对
+
+在仓库根目录运行。每次开始前确认主机和显卡余量，命令本身不安装系统内存保护工具。脚本可用 `--pause-log` 读取外部守护进程追加的日志，按包含 ` pause ` 的事件丢弃受影响的时间段。若使用不同物理设备或 PyTorch 版本，重新生成对应参考值。
+
+```powershell
+$work = Join-Path $env:TEMP ("photfdtd-large-" + [guid]::NewGuid())
+$previous = Join-Path $work "old"
+New-Item -ItemType Directory -Path $work | Out-Null
+git archive --format=zip --output="$work/old.zip" 28891b1 photfdtd
+Expand-Archive -LiteralPath "$work/old.zip" -DestinationPath $previous
+$env:MPLBACKEND = "Agg"
+$env:OMP_NUM_THREADS = $env:OPENBLAS_NUM_THREADS = $env:MKL_NUM_THREADS = "1"
+foreach ($name in "CUDA","CUDA_PML","CUDA_LAYOUT","CUDA_SLAB","CUDA_GRAPH","CUDA_MATERIALS") {
+    [Environment]::SetEnvironmentVariable("PHOTFDTD_$name", $null, "Process")
+}
+python tests/test_cuda.py
+foreach ($geometry in "guide","blocks") {
+    foreach ($n in 200,300) {
+        if ($geometry -eq "blocks" -and $n -eq 200) { continue }
+        foreach ($fp in "float32","float64") {
+            $settings = "--geometry",$geometry,"--size","$n","--precision",$fp
+            $ref = Join-Path $work "$geometry-$n-$fp.json"
+            python benchmarks/cuda_guide.py --checkout $previous @settings --save $ref
+            python benchmarks/cuda_guide.py @settings --compare $ref
+        }
+    }
+}
+```
+
+复现布局表时，在冻结版本上分别令 `PHOTFDTD_CUDA_LAYOUT` 为 `aos` 或 `soa`，`PHOTFDTD_CUDA_PML` 为 `0` 或 `fused`，再用 `--checkout $previous` 和 `--compare` 对相同波导运行。重测默认路径前清除两个变量。
+
+本轮对至少 800 万格、最短边至少 64 格的合适模型自动选用融合 PML。FP32 还会根据 L2 容量、截面大小、源位置、探测器类型和边界条件尝试分片。设 `PHOTFDTD_CUDA_SLAB=0` 保留自动 PML 选择并关闭分片。显式指定 PML 模式也会关闭自动分片。结果中的 `whole_graph` 标识全步 CUDA Graph，`slab_plan` 依次记录源占用的 x 范围（左闭右开）和分片宽度。
+
+该设备由 CUDA 驱动报告 L2 为 32 MiB。复核波导的 FP32 全步图后，200³、300³ 的分片宽度依次为 8、6。
+
+### 同机 Python `fdtd` 0.3.5
+
+用 `benchmarks/fdtd_compare.py` 对比独立安装的 `fdtd` 与本仓库。统一采用 96 × 80 × 64 真空网格、50 nm 间距、六面各 6 层 PML。两者都先无源预热 3 步，再将步计数清零，用相同代码向中心 Ez 加入 1550 nm 高斯包络正弦脉冲，脉冲宽度 7 fs，中心时刻 15 fs。两端均验明场的存储精度和设备，并在运行前后同步 GPU。每种组合采用三个独立进程的中位数，剔除触发内存保护的进程。相对 L2 误差使用同精度 `fdtd` 最后一步的全场作为参考。
+
+| 精度 | fdtd → photfdtd ms/步 | 256 步含导入和建网 s | CUDA 峰值分配 MiB | E 相对 L2 | H 相对 L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP32 | 8.395 → 0.191 | 5.51 → 4.22 | 75.8 → 14.7 | 8.69e-6 | 9.62e-6 |
+| FP64 | 8.859 → 0.479 | 6.01 → 4.05 | 156.5 → 31.0 | 2.27e-14 | 2.29e-14 |
+
+本表的总时间从导入求解库开始，含 CUDA 初始化、建网、预热和 256 步。它排除解释器启动、末场导出和误差计算。两种库的 CPU 峰值工作集约为 558–559 与 590 MiB。由于计算时间波动明显，单步中位数的比值仅适用于这组样本。FP32 的两组范围分别为 8.308–25.917、0.183–0.617 ms/步，FP64 分别为 8.432–22.931、0.449–0.483 ms/步。
+
+```powershell
+foreach ($backend in "torch.cuda.float32","torch.cuda.float64") {
+    foreach ($trial in 1..3) {
+        $ref = Join-Path $work "$backend-$trial.npz"
+        python benchmarks/fdtd_compare.py --engine fdtd --backend $backend --steps 256 --save $ref
+        python benchmarks/fdtd_compare.py --engine photfdtd --backend $backend --steps 256 --compare $ref
+    }
+}
+```
+
+### 同机 Lumerical FDTD 引擎
+
+安装版本为 Ansys Lumerical 2026 R1 FDTD Solver 8.35.4413。GPU 和主机与上文相同，使用 `fdtd-engine.exe -t 1 -gpu` 运行真空模型，六面均设 PML、网格均匀，稳定因子为 0.99，中心放置 z 向电偶极源，波长 1550 nm、脉冲长度 7 fs、偏移 15 fs。建模请求的 6 层 PML 在该版本中实际为 8 层。由模型内域加上两侧各 8 层得到下表格点数，并用引擎 `total FDTD solver speed` 乘 GPU 运行时间除以实跑步数复核。
+
+photfdtd 采用相同网格与步数，在中心对 Ez 施加高斯包络正弦。Lumerical 默认记录偶极子的局域场，内部源归一化、PML 系数和浮点精度未与 photfdtd 对齐。以下数据用于对照同机求解负载，未做跨软件全场误差比较。Lumerical 的 GPU 段取自引擎 `time to run GPU simulation`，另列含 GPU 初始化与后处理的 `time to run FDTD simulation`。photfdtd 为三步无源预热后同步测得的带源求解段，均不含进程启动和建模。
+
+| 网格和步数 | 求解器 | 有效次数 | GPU 求解 s（范围） | MC/s | FDTD 总段 s | WDDM MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 × 84 × 68，1024 步 | Lumerical | 3 | 0.245（0.142–0.259） | 2390 | 0.341 | 120.8 |
+| 100 × 84 × 68，1024 步 | photfdtd FP32 | 3 | 0.683（0.193–0.711） | 856 | — | 136.8 |
+| 100 × 84 × 68，1024 步 | photfdtd FP64 | 3 | 0.518（0.463–0.592） | 1128 | — | 166.8 |
+| 132³，512 步 | Lumerical | 2 | 0.599–1.238 | 952–1965 | 0.851–1.462 | 198.8 |
+| 132³，512 步 | photfdtd FP32 | 3 | 0.508（0.500–0.516） | 2317 | — | 188.8 |
+| 132³，512 步 | photfdtd FP64 | 3 | 1.084（1.077–1.095） | 1087 | — | 260.8 |
+
+三次有效计时的行报告中位数并列单次时间范围。132³ 的 Lumerical 只有两次有效计时，因此只列范围。第三次中型运行在步进中触发保护暂停，整段时间弃用。小模型如在求解前或结束后触发暂停，仅保留日志时间戳确认未受影响的引擎内部计时。photfdtd 碰到暂停时丢弃该次，从零场和空 PML 历史重新建网测量。
+
+WDDM 一列的口径不同。Lumerical 为按引擎进程 ID 约每 100 ms 采集的专用显存最大值，可能漏掉短时峰值。小模型有两次采样，中模型仅保留了一次采样，来自剔除计时的第三次运行。photfdtd 为 CUDA 同步后进程专用显存的时点读数。两者都含驱动与上下文。photfdtd 分配器的 FP32、FP64 峰值在小模型中为 18.2、38.2 MiB，在中型模型中为 66.7、131.7 MiB。WDDM 与分配器数值不能混用。
+
+同一设备不同时间的吞吐波动和模型间差异均较大，无法据此对软件做统一速度排名。完整的 Lumerical 求解器进程还会消耗启动、授权、划分网格和写回文件的时间，这些过程与 photfdtd 的求解段不可直接比较。
+
+在可用 Ansys 许可和 `lumapi` 环境中运行 `benchmarks/lumerical_compare.py`。下方示例使用本机安装目录，输出目录须为 ASCII 路径。每次重复需要不同的 `--trial`。本机经隐藏的普通用户限时任务调用 CAD 和引擎，仓库脚本只包含相同的建模、命令行调用和采样步骤，无需更改系统调度或许可设置。
+
+```powershell
+$root = "D:/Program Files/ANSYS Inc/v261/Lumerical"
+$out = Join-Path $work "lum"
+foreach ($case in "small","medium") {
+    & "$root/python/python.exe" benchmarks/lumerical_compare.py build --root $root --out $out --case $case
+    if ($case -eq "small") {
+        $dims = "--shape","100","84","68","--step-nm","50","--steps","1024"
+    } else {
+        $dims = "--shape","132","132","132","--step-nm","20","--steps","512"
+    }
+    foreach ($i in 1..3) {
+        python benchmarks/lumerical_compare.py gpu --root $root --out $out --case $case --trial $i
+        foreach ($fp in "float32","float64") {
+            python benchmarks/fdtd_compare.py --engine photfdtd --backend "torch.cuda.$fp" --pml 8 @dims
+        }
+    }
+}
+```
+
+## 原生 CUDA 坐标解码及材料表压缩
+
+200³、FP32、20 nm 均匀网格采用六面各 8 格 PML，两个交叠的三维介质块，全域以固定种子初始化 E/H。基线为本次修改前的工作区，源码摘要见 [逐进程原始记录](cuda_material_evidence.json)。同一台 RTX 4060 Laptop GPU、Torch 2.4.0+cu118，按基线、优化、优化、基线依次启动四个进程。每进程预热 8 步，随后同步测量 5 组各 32 步。
+
+| 指标 | 基线 | 优化后 |
+|---|---:|---:|
+| 10 组同步计时中位数，ms/步 | 2.2410 | 2.0492 |
+| 吞吐，百万格点更新/秒 | 3570 | 3904 |
+| CUDA 峰值分配，MiB | 241.08 | 232.71 |
+| CUDA 峰值保留，MiB | 264.0 | 248.0 |
+| 同步后 WDDM 进程专用显存，MiB | 372.80 | 356.80 |
+| 进程峰值工作集范围，MiB | 661.55–662.75 | 661.38–682.30 |
+
+吞吐提高 9.36%。四个进程的末步 E/H 全场摘要逐位一致，物理可用内存采样最低为 585 MiB。此组未测得稳定的主机工作集下降。另测波导时，两次候选进程全生命周期内可用内存低于 500 MiB，均已剔除。
+
+CUDA Yee 内核以无符号乘法高位及一次余数修正精确解码线性索引。每个材料条目保留原精度的三个倒介电常数。1–256 项使用单字节索引，257–65536 项自动提升到两个字节，超出容量使用稠密系数。各坐标方向仍可复用相同的材料截面。持久化 PTX 按源码、编译器标识、设备架构、场精度及布局区分，匹配的重复进程可跳过 NVRTC 编译。常规 CUDA 驱动仍负责 PTX 装载。缓存目录不可写时继续执行内存中的已编译模块。

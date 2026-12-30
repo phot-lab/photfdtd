@@ -1,0 +1,2170 @@
+{
+  "baseline": [
+    {
+      "kind": "ysplitter",
+      "shape": [
+        370,
+        209,
+        1
+      ],
+      "dx": 30,
+      "dt_fs": 0.07005203380146562,
+      "steps": 2415,
+      "last_e_fs": 169.105609596738,
+      "last_h_fs": 169.14063561363872,
+      "duration_fs": 169.17566163053945,
+      "pml_nm": 360,
+      "pml_faces": 4,
+      "shape_nm": [
+        11100,
+        6270,
+        null
+      ]
+    },
+    {
+      "kind": "default",
+      "shape": [
+        128,
+        72,
+        40
+      ],
+      "dx": 40,
+      "dt_fs": 0.07626299478124024,
+      "steps": 900,
+      "last_e_fs": 68.56043230833498,
+      "last_h_fs": 68.59856380572559,
+      "duration_fs": 68.63669530311621,
+      "pml_nm": 240,
+      "pml_faces": 6,
+      "shape_nm": [
+        5120,
+        2880,
+        1600
+      ]
+    },
+    {
+      "kind": "mzi",
+      "shape": [
+        990,
+        195,
+        1
+      ],
+      "dx": 30,
+      "dt_fs": 0.07005203380146562,
+      "steps": 6784,
+      "last_e_fs": 475.16294527534126,
+      "last_h_fs": 475.197971292242,
+      "duration_fs": 475.2329973091427,
+      "pml_nm": 360,
+      "pml_faces": 4,
+      "shape_nm": [
+        29700,
+        5850,
+        null
+      ]
+    },
+    {
+      "kind": "cone",
+      "shape": [
+        200,
+        85,
+        85
+      ],
+      "dx": 60,
+      "dt_fs": 0.11439449217186035,
+      "steps": 1030,
+      "last_e_fs": 117.7119324448443,
+      "last_h_fs": 117.76912969093023,
+      "duration_fs": 117.82632693701616,
+      "pml_nm": 480,
+      "pml_faces": 6,
+      "shape_nm": [
+        12000,
+        5100,
+        5100
+      ]
+    },
+    {
+      "kind": "sbend",
+      "shape": [
+        400,
+        209,
+        1
+      ],
+      "dx": 30,
+      "dt_fs": 0.07005203380146562,
+      "steps": 2561,
+      "last_e_fs": 179.33320653175198,
+      "last_h_fs": 179.3682325486527,
+      "duration_fs": 179.40325856555344,
+      "pml_nm": 360,
+      "pml_faces": 4,
+      "shape_nm": [
+        12000,
+        6270,
+        null
+      ]
+    }
+  ],
+  "ysplitter_cw_cuda_fp64": [
+    {
+      "kind": "ysplitter",
+      "roundtrip_changed": [],
+      "dx": 30.0,
+      "shape": [
+        370,
+        209,
+        1
+      ],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ],
+      "steps": 2415,
+      "pml": 12,
+      "max_point_error_nm": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "pml_error_nm": 0.0,
+      "duration_error_fs": 0.0,
+      "dt_fs": 0.07005203380146562,
+      "last_e_fs": 169.105609596738,
+      "last_h_fs": 169.14063561363872,
+      "duration_fs": 169.17566163053945,
+      "pml_nm": 360.0,
+      "pml_faces": 4,
+      "shape_nm": [
+        11100.0,
+        6270.0,
+        null
+      ],
+      "report": {
+        "shape_nm": [
+          11100,
+          6270,
+          0.0
+        ],
+        "actual_shape_nm": [
+          11100.0,
+          6270.0,
+          0.0
+        ],
+        "pml_nm": 360,
+        "actual_pml_nm": 360.0,
+        "duration_fs": 169.17566163053945,
+        "actual_duration_fs": 169.17566163053945,
+        "dt_fs": 0.07005203380146562,
+        "last_e_fs": 169.105609596738,
+        "last_h_fs": 169.14063561363872,
+        "max_error_nm": 0.0,
+        "notes": []
+      },
+      "power": {
+        "T": 0.9910703893594343,
+        "ports": [
+          0.49553519390105616,
+          0.4955351954583781
+        ],
+        "R": 0.004026811495907718,
+        "incident": 0.9999565736871674,
+        "reference": 0.9996949188449223,
+        "flux": 0.9933189697659498,
+        "Rref": 1.8364598168643367e-10,
+        "reverse": 5.579383188882984e-08,
+        "reverse_ref": 5.229176556210259e-08,
+        "delta5cycles": -0.00011248592097057308,
+        "parity": [
+          8.963494556541568e-06,
+          3.163247832136863e-06,
+          1.1449184721251097e-05
+        ],
+        "imbalance": 1.571353513123554e-09
+      }
+    },
+    {
+      "kind": "ysplitter",
+      "roundtrip_changed": [],
+      "dx": 15.0,
+      "shape": [
+        740,
+        418,
+        1
+      ],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ],
+      "steps": 4830,
+      "pml": 24,
+      "max_point_error_nm": 7.5,
+      "max_boundary_error_nm": 0.0,
+      "pml_error_nm": 0.0,
+      "duration_error_fs": 0.0,
+      "dt_fs": 0.03502601690073281,
+      "last_e_fs": 169.14063561363872,
+      "last_h_fs": 169.1581486220891,
+      "duration_fs": 169.17566163053945,
+      "pml_nm": 360.0,
+      "pml_faces": 4,
+      "shape_nm": [
+        11100.0,
+        6270.0,
+        null
+      ],
+      "report": {
+        "shape_nm": [
+          11100,
+          6270,
+          0.0
+        ],
+        "actual_shape_nm": [
+          11100.0,
+          6270.0,
+          0.0
+        ],
+        "pml_nm": 360,
+        "actual_pml_nm": 360.0,
+        "duration_fs": 169.17566163053945,
+        "actual_duration_fs": 169.17566163053945,
+        "dt_fs": 0.03502601690073281,
+        "last_e_fs": 169.14063561363872,
+        "last_h_fs": 169.1581486220891,
+        "max_error_nm": 7.5,
+        "notes": [
+          {
+            "zh": "格点量化后，坐标或参数最大偏差 7.5 nm",
+            "en": "Largest coordinate or parameter rounding error: 7.5 nm"
+          }
+        ]
+      },
+      "power": {
+        "T": 0.9949891201293543,
+        "ports": [
+          0.4974945592754865,
+          0.49749456085386773
+        ],
+        "R": 0.0019397455196476772,
+        "incident": 1.0000101915098516,
+        "reference": 0.9998124584558985,
+        "flux": 0.9968180764508181,
+        "Rref": 5.759846461838753e-14,
+        "reverse": 2.1593794560750437e-10,
+        "reverse_ref": 9.453609691800594e-10,
+        "delta5cycles": 1.0044454091917565e-05,
+        "parity": [
+          1.9160718007232466e-06,
+          3.345535857359161e-07,
+          5.447980497604775e-07
+        ],
+        "imbalance": 1.5863301131474476e-09
+      }
+    },
+    {
+      "kind": "ysplitter",
+      "roundtrip_changed": [],
+      "dx": 23.0,
+      "shape": [
+        483,
+        273,
+        1
+      ],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ],
+      "steps": 3150,
+      "pml": 16,
+      "max_point_error_nm": 5.5,
+      "max_boundary_error_nm": 30.0,
+      "pml_error_nm": 8.0,
+      "duration_error_fs": 0.0,
+      "dt_fs": 0.053706559247790296,
+      "last_e_fs": 169.12195507129164,
+      "last_h_fs": 169.14880835091554,
+      "duration_fs": 169.17566163053942,
+      "pml_nm": 368.0,
+      "pml_faces": 4,
+      "shape_nm": [
+        11109.0,
+        6279.0,
+        null
+      ],
+      "report": {
+        "shape_nm": [
+          11100,
+          6270,
+          0.0
+        ],
+        "actual_shape_nm": [
+          11109.0,
+          6279.0,
+          0.0
+        ],
+        "pml_nm": 360,
+        "actual_pml_nm": 368.0,
+        "duration_fs": 169.17566163053945,
+        "actual_duration_fs": 169.17566163053942,
+        "dt_fs": 0.053706559247790296,
+        "last_e_fs": 169.12195507129164,
+        "last_h_fs": 169.14880835091554,
+        "max_error_nm": 30.0,
+        "notes": [
+          {
+            "zh": "格点量化后，坐标或参数最大偏差 30 nm",
+            "en": "Largest coordinate or parameter rounding error: 30 nm"
+          }
+        ]
+      },
+      "power": {
+        "T": 0.9951953036256731,
+        "ports": [
+          0.4975976536616972,
+          0.49759764996397593
+        ],
+        "R": 0.000536257267891709,
+        "incident": 0.9999944321045762,
+        "reference": 1.0000164348253586,
+        "flux": 0.9973049978600479,
+        "Rref": 3.2184349310723737e-11,
+        "reverse": 7.826914332048782e-09,
+        "reverse_ref": 9.179903389585388e-09,
+        "delta5cycles": 8.942464265082606e-05,
+        "parity": [
+          4.106291970672258e-06,
+          1.1293234037989492e-06,
+          3.291674061013143e-06
+        ],
+        "imbalance": 3.7155734983416006e-09
+      }
+    },
+    {
+      "kind": "ysplitter",
+      "roundtrip_changed": [],
+      "dx": 17.0,
+      "shape": [
+        653,
+        369,
+        1
+      ],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ],
+      "steps": 4262,
+      "pml": 21,
+      "max_point_error_nm": 8.5,
+      "max_boundary_error_nm": 16.0,
+      "pml_error_nm": -3.0,
+      "duration_error_fs": 0.009340271173528748,
+      "dt_fs": 0.03969615248749718,
+      "last_e_fs": 169.14530574922549,
+      "last_h_fs": 169.16515382546922,
+      "duration_fs": 169.18500190171298,
+      "pml_nm": 357.0,
+      "pml_faces": 4,
+      "shape_nm": [
+        11101.0,
+        6273.0,
+        null
+      ],
+      "report": {
+        "shape_nm": [
+          11100,
+          6270,
+          0.0
+        ],
+        "actual_shape_nm": [
+          11101.0,
+          6273.0,
+          0.0
+        ],
+        "pml_nm": 360,
+        "actual_pml_nm": 357.0,
+        "duration_fs": 169.17566163053945,
+        "actual_duration_fs": 169.18500190171298,
+        "dt_fs": 0.03969615248749718,
+        "last_e_fs": 169.14530574922549,
+        "last_h_fs": 169.16515382546922,
+        "max_error_nm": 16.0,
+        "notes": [
+          {
+            "zh": "格点量化后，坐标或参数最大偏差 16 nm",
+            "en": "Largest coordinate or parameter rounding error: 16 nm"
+          },
+          {
+            "zh": "整步时长偏差 +0.00934027 fs",
+            "en": "Whole-step duration error: +0.00934027 fs"
+          }
+        ]
+      },
+      "power": {
+        "T": 0.9969827661466237,
+        "ports": [
+          0.49849138184494945,
+          0.49849138430167433
+        ],
+        "R": 0.00045580388587112126,
+        "incident": 1.0000121164418525,
+        "reference": 0.9997199871165048,
+        "flux": 0.9983407427373632,
+        "Rref": 8.438391213298716e-14,
+        "reverse": 7.5691501665897e-10,
+        "reverse_ref": 1.422241463398947e-09,
+        "delta5cycles": 0.00028816190029723465,
+        "parity": [
+          2.206544579583684e-06,
+          4.374438344718064e-07,
+          8.644339327429565e-07
+        ],
+        "imbalance": 2.4641598255309365e-09
+      }
+    }
+  ],
+  "default_edits": {
+    "original": {
+      "shape_nm": [
+        5120,
+        2880,
+        1600
+      ],
+      "actual_shape_nm": [
+        5120,
+        2880,
+        1600
+      ],
+      "pml_nm": 240,
+      "actual_pml_nm": 240,
+      "duration_fs": 68.63669530311621,
+      "actual_duration_fs": 68.63669530311621,
+      "dt_fs": 0.07626299478124024,
+      "last_e_fs": 68.56043230833498,
+      "last_h_fs": 68.59856380572559,
+      "max_error_nm": 0,
+      "notes": []
+    },
+    "finer": {
+      "shape_nm": [
+        5120,
+        2880,
+        1600
+      ],
+      "actual_shape_nm": [
+        5125,
+        2875,
+        1600
+      ],
+      "pml_nm": 240,
+      "actual_pml_nm": 250,
+      "duration_fs": 68.63669530311621,
+      "actual_duration_fs": 68.6366953031162,
+      "dt_fs": 0.04766437173827514,
+      "last_e_fs": 68.58903093137792,
+      "last_h_fs": 68.61286311724706,
+      "max_error_nm": 25,
+      "notes": [
+        {
+          "zh": "格点量化后，坐标或参数最大偏差 25 nm",
+          "en": "Largest coordinate or parameter rounding error: 25 nm"
+        }
+      ]
+    },
+    "thinPml": {
+      "shape_nm": [
+        5120,
+        2880,
+        1600
+      ],
+      "actual_shape_nm": [
+        5125,
+        2875,
+        1600
+      ],
+      "pml_nm": 212,
+      "actual_pml_nm": 200,
+      "duration_fs": 68.63669530311621,
+      "actual_duration_fs": 68.6366953031162,
+      "dt_fs": 0.04766437173827514,
+      "last_e_fs": 68.58903093137792,
+      "last_h_fs": 68.61286311724706,
+      "max_error_nm": 25,
+      "notes": [
+        {
+          "zh": "格点量化后，坐标或参数最大偏差 25 nm",
+          "en": "Largest coordinate or parameter rounding error: 25 nm"
+        }
+      ]
+    },
+    "edited": {
+      "shape_nm": [
+        5120,
+        2880,
+        1600
+      ],
+      "actual_shape_nm": [
+        5125,
+        2875,
+        1600
+      ],
+      "pml_nm": 212,
+      "actual_pml_nm": 200,
+      "duration_fs": 40.123,
+      "actual_duration_fs": 40.13340100362767,
+      "dt_fs": 0.04766437173827514,
+      "last_e_fs": 40.08573663188939,
+      "last_h_fs": 40.10956881775853,
+      "max_error_nm": 25,
+      "notes": [
+        {
+          "zh": "格点量化后，坐标或参数最大偏差 25 nm",
+          "en": "Largest coordinate or parameter rounding error: 25 nm"
+        },
+        {
+          "zh": "整步时长偏差 +0.010401 fs",
+          "en": "Whole-step duration error: +0.010401 fs"
+        }
+      ]
+    },
+    "restored": {
+      "shape_nm": [
+        5120,
+        2880,
+        1600
+      ],
+      "actual_shape_nm": [
+        5120,
+        2880,
+        1600
+      ],
+      "pml_nm": 212,
+      "actual_pml_nm": 200,
+      "duration_fs": 40.123,
+      "actual_duration_fs": 40.114335254932364,
+      "dt_fs": 0.07626299478124024,
+      "last_e_fs": 40.038072260151125,
+      "last_h_fs": 40.07620375754175,
+      "max_error_nm": 12,
+      "notes": [
+        {
+          "zh": "格点量化后，坐标或参数最大偏差 12 nm",
+          "en": "Largest coordinate or parameter rounding error: 12 nm"
+        },
+        {
+          "zh": "整步时长偏差 -0.00866475 fs",
+          "en": "Whole-step duration error: -0.00866475 fs"
+        }
+      ]
+    }
+  },
+  "grid_construction": [
+    {
+      "kind": "arc",
+      "dx": 25,
+      "shape": [
+        312,
+        312,
+        1
+      ],
+      "steps": 3667,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 214.06733995831203,
+      "duration_error_fs": -0.011675338966910935,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 12.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "box",
+      "dx": 25,
+      "shape": [
+        180,
+        217,
+        1
+      ],
+      "steps": 1616,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 94.33673885264037,
+      "duration_error_fs": -0.02335067793382187,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "circle",
+      "dx": 55,
+      "shape": [
+        87,
+        93,
+        93
+      ],
+      "steps": 687,
+      "pml": 9,
+      "pml_nm": 495,
+      "dt_fs": 0.10486161782420532,
+      "duration_fs": 72.03993144522906,
+      "duration_error_fs": -0.028598623042965086,
+      "max_boundary_error_nm": 25,
+      "max_point_error_nm": 12.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "cone",
+      "dx": 55,
+      "shape": [
+        218,
+        93,
+        93
+      ],
+      "steps": 1124,
+      "pml": 9,
+      "pml_nm": 495,
+      "dt_fs": 0.10486161782420532,
+      "duration_fs": 117.86445843440679,
+      "duration_error_fs": 0.03813149739062012,
+      "max_boundary_error_nm": 25,
+      "max_point_error_nm": 12.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "directional_coupler",
+      "dx": 25,
+      "shape": [
+        624,
+        234,
+        1
+      ],
+      "steps": 3773,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 220.2552696107748,
+      "duration_error_fs": 0.011675338966910935,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 2,
+      "port_components": [
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "kind": "ellipsoid",
+      "dx": 55,
+      "shape": [
+        87,
+        93,
+        93
+      ],
+      "steps": 687,
+      "pml": 9,
+      "pml_nm": 495,
+      "dt_fs": 0.10486161782420532,
+      "duration_fs": 72.03993144522906,
+      "duration_error_fs": -0.028598623042965086,
+      "max_boundary_error_nm": 25,
+      "max_point_error_nm": 12.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "fiber",
+      "dx": 55,
+      "shape": [
+        87,
+        93,
+        93
+      ],
+      "steps": 687,
+      "pml": 9,
+      "pml_nm": 495,
+      "dt_fs": 0.10486161782420532,
+      "duration_fs": 72.03993144522906,
+      "duration_error_fs": -0.028598623042965086,
+      "max_boundary_error_nm": 25,
+      "max_point_error_nm": 12.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "fwg",
+      "dx": 25,
+      "shape": [
+        286,
+        352,
+        1
+      ],
+      "steps": 1872,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 109.28117273028637,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 5,
+      "port_components": []
+    },
+    {
+      "kind": "grating",
+      "dx": 25,
+      "shape": [
+        252,
+        217,
+        1
+      ],
+      "steps": 1966,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 114.7685820447345,
+      "duration_error_fs": 0.02335067793382187,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 6,
+      "port_components": []
+    },
+    {
+      "kind": "mmi",
+      "dx": 25,
+      "shape": [
+        492,
+        251,
+        1
+      ],
+      "steps": 3132,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 182.83580822182526,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 15,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "mzi",
+      "dx": 31,
+      "shape": [
+        958,
+        189,
+        1
+      ],
+      "steps": 6565,
+      "pml": 12,
+      "pml_nm": 372,
+      "dt_fs": 0.0723871015948478,
+      "duration_fs": 475.22132197017584,
+      "duration_error_fs": -0.011675338966910935,
+      "max_boundary_error_nm": 15,
+      "max_point_error_nm": 10.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 2,
+      "port_components": [
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "kind": "sbend",
+      "dx": 25,
+      "shape": [
+        480,
+        251,
+        1
+      ],
+      "steps": 3073,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 179.39158322658653,
+      "duration_error_fs": -0.011675338966910935,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "taper",
+      "dx": 25,
+      "shape": [
+        288,
+        251,
+        1
+      ],
+      "steps": 2141,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 124.98450364078157,
+      "duration_error_fs": 0.011675338966910935,
+      "max_boundary_error_nm": 15,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "tff",
+      "dx": 25,
+      "shape": [
+        252,
+        217,
+        1
+      ],
+      "steps": 1966,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 114.7685820447345,
+      "duration_error_fs": 0.02335067793382187,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 6,
+      "port_components": []
+    },
+    {
+      "kind": "waveguide",
+      "dx": 25,
+      "shape": [
+        336,
+        217,
+        1
+      ],
+      "steps": 2374,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 138.5862735372328,
+      "duration_error_fs": 0.02335067793382187,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "ysplitter",
+      "dx": 25,
+      "shape": [
+        444,
+        251,
+        1
+      ],
+      "steps": 2898,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 169.17566163053948,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 40,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "phc_w1",
+      "dx": 25,
+      "shape": [
+        502,
+        270,
+        1
+      ],
+      "steps": 7958,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 464.56173749338615,
+      "duration_error_fs": -0.02335067793382187,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "phc_w0",
+      "dx": 25,
+      "shape": [
+        502,
+        270,
+        1
+      ],
+      "steps": 7958,
+      "pml": 14,
+      "pml_nm": 350,
+      "dt_fs": 0.05837669483455468,
+      "duration_fs": 464.56173749338615,
+      "duration_error_fs": -0.02335067793382187,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "default",
+      "dx": 25,
+      "shape": [
+        205,
+        115,
+        64
+      ],
+      "steps": 1440,
+      "pml": 10,
+      "pml_nm": 250,
+      "dt_fs": 0.04766437173827514,
+      "duration_fs": 68.6366953031162,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 15,
+      "max_point_error_nm": 12.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "default",
+      "dx": 30,
+      "shape": [
+        171,
+        96,
+        53
+      ],
+      "steps": 1200,
+      "pml": 8,
+      "pml_nm": 240,
+      "dt_fs": 0.05719724608593017,
+      "duration_fs": 68.63669530311621,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 10,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    }
+  ],
+  "geometry_sweep": [
+    {
+      "kind": "arc",
+      "dx": 22.5,
+      "shape": [
+        347,
+        347,
+        1
+      ],
+      "steps": 4075,
+      "pml": 16,
+      "duration_error_fs": 0.017513008450366404,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 11.25,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "arc",
+      "dx": 15.0,
+      "shape": [
+        520,
+        520,
+        1
+      ],
+      "steps": 6112,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "arc",
+      "dx": 36.0,
+      "shape": [
+        217,
+        217,
+        1
+      ],
+      "steps": 2547,
+      "pml": 10,
+      "duration_error_fs": 0.02802081352058624,
+      "max_boundary_error_nm": 12.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "box",
+      "dx": 22.5,
+      "shape": [
+        200,
+        241,
+        1
+      ],
+      "steps": 1796,
+      "pml": 16,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "box",
+      "dx": 15.0,
+      "shape": [
+        300,
+        362,
+        1
+      ],
+      "steps": 2694,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "box",
+      "dx": 36.0,
+      "shape": [
+        125,
+        151,
+        1
+      ],
+      "steps": 1123,
+      "pml": 10,
+      "duration_error_fs": 0.04203122028087937,
+      "max_boundary_error_nm": 18.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "circle",
+      "dx": 45.0,
+      "shape": [
+        107,
+        113,
+        113
+      ],
+      "steps": 840,
+      "pml": 11,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 15.0,
+      "max_point_error_nm": 22.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "circle",
+      "dx": 30.0,
+      "status": "rejected_limit",
+      "error": "矢量导模每边至少 3 格，总面积不超过 16384 格 / Mode plane requires at least 3 cells per side and at most 16384 total"
+    },
+    {
+      "kind": "circle",
+      "dx": 72.0,
+      "shape": [
+        67,
+        71,
+        71
+      ],
+      "steps": 525,
+      "pml": 7,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 36.0,
+      "max_point_error_nm": 18.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "cone",
+      "dx": 45.0,
+      "shape": [
+        267,
+        113,
+        113
+      ],
+      "steps": 1373,
+      "pml": 11,
+      "duration_error_fs": -0.028598623042965086,
+      "max_boundary_error_nm": 15.0,
+      "max_point_error_nm": 22.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "cone",
+      "dx": 30.0,
+      "status": "rejected_limit",
+      "error": "矢量导模每边至少 3 格，总面积不超过 16384 格 / Mode plane requires at least 3 cells per side and at most 16384 total"
+    },
+    {
+      "kind": "cone",
+      "dx": 72.0,
+      "shape": [
+        167,
+        71,
+        71
+      ],
+      "steps": 858,
+      "pml": 7,
+      "duration_error_fs": -0.045757796868744136,
+      "max_boundary_error_nm": 36.0,
+      "max_point_error_nm": 18.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "directional_coupler",
+      "dx": 22.5,
+      "shape": [
+        693,
+        260,
+        1
+      ],
+      "steps": 4192,
+      "pml": 16,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 2,
+      "port_components": [
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "kind": "directional_coupler",
+      "dx": 15.0,
+      "status": "rejected_limit",
+      "error": "网格超过限制 / Mesh exceeds 1024 per axis or 32 million cells"
+    },
+    {
+      "kind": "directional_coupler",
+      "dx": 36.0,
+      "shape": [
+        433,
+        163,
+        1
+      ],
+      "steps": 2620,
+      "pml": 10,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 18.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 2,
+      "port_components": [
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "kind": "ellipsoid",
+      "dx": 45.0,
+      "shape": [
+        107,
+        113,
+        113
+      ],
+      "steps": 840,
+      "pml": 11,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 15.0,
+      "max_point_error_nm": 22.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "ellipsoid",
+      "dx": 30.0,
+      "status": "rejected_limit",
+      "error": "矢量导模每边至少 3 格，总面积不超过 16384 格 / Mode plane requires at least 3 cells per side and at most 16384 total"
+    },
+    {
+      "kind": "ellipsoid",
+      "dx": 72.0,
+      "shape": [
+        67,
+        71,
+        71
+      ],
+      "steps": 525,
+      "pml": 7,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 36.0,
+      "max_point_error_nm": 18.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "fiber",
+      "dx": 45.0,
+      "shape": [
+        107,
+        113,
+        113
+      ],
+      "steps": 840,
+      "pml": 11,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 15.0,
+      "max_point_error_nm": 22.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "fiber",
+      "dx": 30.0,
+      "status": "rejected_limit",
+      "error": "矢量导模每边至少 3 格，总面积不超过 16384 格 / Mode plane requires at least 3 cells per side and at most 16384 total"
+    },
+    {
+      "kind": "fiber",
+      "dx": 72.0,
+      "shape": [
+        67,
+        71,
+        71
+      ],
+      "steps": 525,
+      "pml": 7,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 36.0,
+      "max_point_error_nm": 18.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "fwg",
+      "dx": 22.5,
+      "shape": [
+        317,
+        391,
+        1
+      ],
+      "steps": 2080,
+      "pml": 16,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 11.25,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 3,
+      "port_components": []
+    },
+    {
+      "kind": "fwg",
+      "dx": 15.0,
+      "shape": [
+        476,
+        586,
+        1
+      ],
+      "steps": 3120,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 3,
+      "port_components": []
+    },
+    {
+      "kind": "fwg",
+      "dx": 36.0,
+      "shape": [
+        198,
+        244,
+        1
+      ],
+      "steps": 1300,
+      "pml": 10,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 12.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 3,
+      "port_components": []
+    },
+    {
+      "kind": "grating",
+      "dx": 22.5,
+      "shape": [
+        280,
+        241,
+        1
+      ],
+      "steps": 2184,
+      "pml": 16,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 6,
+      "port_components": []
+    },
+    {
+      "kind": "grating",
+      "dx": 15.0,
+      "shape": [
+        420,
+        362,
+        1
+      ],
+      "steps": 3276,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 6,
+      "port_components": []
+    },
+    {
+      "kind": "grating",
+      "dx": 36.0,
+      "shape": [
+        175,
+        151,
+        1
+      ],
+      "steps": 1365,
+      "pml": 10,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 18.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 6,
+      "port_components": []
+    },
+    {
+      "kind": "mmi",
+      "dx": 22.5,
+      "shape": [
+        547,
+        279,
+        1
+      ],
+      "steps": 3480,
+      "pml": 16,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 30.0,
+      "max_point_error_nm": 11.25,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "mmi",
+      "dx": 15.0,
+      "shape": [
+        820,
+        418,
+        1
+      ],
+      "steps": 5220,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "mmi",
+      "dx": 36.0,
+      "shape": [
+        342,
+        174,
+        1
+      ],
+      "steps": 2175,
+      "pml": 10,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 36.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "mzi",
+      "dx": 22.5,
+      "status": "rejected_limit",
+      "error": "网格超过限制 / Mesh exceeds 1024 per axis or 32 million cells"
+    },
+    {
+      "kind": "mzi",
+      "dx": 15.0,
+      "status": "rejected_limit",
+      "error": "网格超过限制 / Mesh exceeds 1024 per axis or 32 million cells"
+    },
+    {
+      "kind": "mzi",
+      "dx": 36.0,
+      "shape": [
+        825,
+        163,
+        1
+      ],
+      "steps": 5653,
+      "pml": 10,
+      "duration_error_fs": -0.02802081352058624,
+      "max_boundary_error_nm": 18.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 2,
+      "port_components": [
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "kind": "sbend",
+      "dx": 22.5,
+      "shape": [
+        533,
+        279,
+        1
+      ],
+      "steps": 3415,
+      "pml": 16,
+      "duration_error_fs": 0.017513008450366404,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "sbend",
+      "dx": 15.0,
+      "shape": [
+        800,
+        418,
+        1
+      ],
+      "steps": 5122,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "sbend",
+      "dx": 36.0,
+      "shape": [
+        333,
+        174,
+        1
+      ],
+      "steps": 2134,
+      "pml": 10,
+      "duration_error_fs": -0.01401040676029312,
+      "max_boundary_error_nm": 30.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "taper",
+      "dx": 22.5,
+      "shape": [
+        320,
+        279,
+        1
+      ],
+      "steps": 2379,
+      "pml": 16,
+      "duration_error_fs": 0.017513008450366404,
+      "max_boundary_error_nm": 15.0,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "taper",
+      "dx": 15.0,
+      "shape": [
+        480,
+        418,
+        1
+      ],
+      "steps": 3568,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "taper",
+      "dx": 36.0,
+      "shape": [
+        200,
+        174,
+        1
+      ],
+      "steps": 1487,
+      "pml": 10,
+      "duration_error_fs": 0.02802081352058624,
+      "max_boundary_error_nm": 18.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "tff",
+      "dx": 22.5,
+      "shape": [
+        280,
+        241,
+        1
+      ],
+      "steps": 2184,
+      "pml": 16,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 6,
+      "port_components": []
+    },
+    {
+      "kind": "tff",
+      "dx": 15.0,
+      "shape": [
+        420,
+        362,
+        1
+      ],
+      "steps": 3276,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 6,
+      "port_components": []
+    },
+    {
+      "kind": "tff",
+      "dx": 36.0,
+      "shape": [
+        175,
+        151,
+        1
+      ],
+      "steps": 1365,
+      "pml": 10,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 18.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 6,
+      "port_components": []
+    },
+    {
+      "kind": "waveguide",
+      "dx": 22.5,
+      "shape": [
+        373,
+        241,
+        1
+      ],
+      "steps": 2637,
+      "pml": 16,
+      "duration_error_fs": -0.017513008450366404,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "waveguide",
+      "dx": 15.0,
+      "shape": [
+        560,
+        362,
+        1
+      ],
+      "steps": 3956,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "waveguide",
+      "dx": 36.0,
+      "shape": [
+        233,
+        151,
+        1
+      ],
+      "steps": 1648,
+      "pml": 10,
+      "duration_error_fs": -0.02802081352058624,
+      "max_boundary_error_nm": 12.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "ysplitter",
+      "dx": 22.5,
+      "shape": [
+        493,
+        279,
+        1
+      ],
+      "steps": 3220,
+      "pml": 16,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 30.0,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "ysplitter",
+      "dx": 15.0,
+      "shape": [
+        740,
+        418,
+        1
+      ],
+      "steps": 4830,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "ysplitter",
+      "dx": 36.0,
+      "shape": [
+        308,
+        174,
+        1
+      ],
+      "steps": 2013,
+      "pml": 10,
+      "duration_error_fs": 0.04203122028087937,
+      "max_boundary_error_nm": 24.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "phc_w1",
+      "dx": 22.5,
+      "shape": [
+        557,
+        300,
+        1
+      ],
+      "steps": 8843,
+      "pml": 16,
+      "duration_error_fs": 0.017513008450366404,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "phc_w1",
+      "dx": 15.0,
+      "shape": [
+        836,
+        450,
+        1
+      ],
+      "steps": 13264,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "phc_w1",
+      "dx": 36.0,
+      "shape": [
+        348,
+        188,
+        1
+      ],
+      "steps": 5527,
+      "pml": 10,
+      "duration_error_fs": 0.02802081352058624,
+      "max_boundary_error_nm": 30.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "phc_w0",
+      "dx": 22.5,
+      "shape": [
+        557,
+        300,
+        1
+      ],
+      "steps": 8843,
+      "pml": 16,
+      "duration_error_fs": 0.017513008450366404,
+      "max_boundary_error_nm": 7.5,
+      "max_point_error_nm": 3.75,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "phc_w0",
+      "dx": 15.0,
+      "shape": [
+        836,
+        450,
+        1
+      ],
+      "steps": 13264,
+      "pml": 24,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 7.5,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "phc_w0",
+      "dx": 36.0,
+      "shape": [
+        348,
+        188,
+        1
+      ],
+      "steps": 5527,
+      "pml": 10,
+      "duration_error_fs": 0.02802081352058624,
+      "max_boundary_error_nm": 30.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [
+        0,
+        0
+      ],
+      "components": 1,
+      "port_components": [
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "default",
+      "dx": 30.0,
+      "shape": [
+        171,
+        96,
+        53
+      ],
+      "steps": 1200,
+      "pml": 8,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 10.0,
+      "max_point_error_nm": 15.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "default",
+      "dx": 20.0,
+      "shape": [
+        256,
+        144,
+        80
+      ],
+      "steps": 1800,
+      "pml": 12,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 0.0,
+      "max_point_error_nm": 10.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    },
+    {
+      "kind": "default",
+      "dx": 48.0,
+      "shape": [
+        107,
+        60,
+        33
+      ],
+      "steps": 750,
+      "pml": 5,
+      "duration_error_fs": 0.0,
+      "max_boundary_error_nm": 16.0,
+      "max_point_error_nm": 20.0,
+      "roundtrip_changed": [],
+      "joint_mismatch": [],
+      "components": 1,
+      "port_components": []
+    }
+  ]
+}

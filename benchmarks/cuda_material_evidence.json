@@ -1,0 +1,268 @@
+{
+  "hardware": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "torch": "2.4.0+cu118",
+  "grid": [
+    200,
+    200,
+    200
+  ],
+  "precision": "float32",
+  "warmup_steps": 8,
+  "steps_per_sample": 32,
+  "samples_per_process": 5,
+  "baseline_sources_sha256": {
+    "photfdtd/fdtd/_cuda.py": "85f6811bd8ca1863e69da6dea3d315482ca564c877dd6494d0223e1819eea003",
+    "photfdtd/fdtd/_materials.py": "e916f18e64e3a429109f1db9661d25474a752c0f08a211f8208f9e0bc1537f07",
+    "benchmarks/cuda_guide.py": "1a9668170bc3012c63960bca02173b7eb14c23a76f3c35646eca4aa70520eec4"
+  },
+  "runs": [
+    {
+      "geometry": "blocks",
+      "version": "baseline",
+      "min_available_host_mib": 833,
+      "accepted": true,
+      "pause_events": 0,
+      "samples_ms": [
+        2.282290624862071,
+        2.377515622356441,
+        2.3735249997116625,
+        2.3751437511236873,
+        2.3203968739835545
+      ],
+      "median_ms": 2.3735249997116625,
+      "peak_rss_mib": 662.75390625,
+      "peak_allocated_mib": 241.07763671875,
+      "peak_reserved_mib": 264.0,
+      "live_mib": 237.41650390625,
+      "wddm_dedicated_mib": 372.80078125,
+      "steps": 168,
+      "E": {
+        "sha256": "78be0d1b8c3fe2d4390f65ff78893fc809e9f861422e78ce5c4b1ffd2d0e0dba",
+        "max_abs": 6.468337059020996,
+        "norm2": 26033446.836061172
+      },
+      "H": {
+        "sha256": "a5ba8991eaad59cd057eaf610f5f0bf29cfb8e6c7dc39a258956d6efceafc67e",
+        "max_abs": 7.664624214172363,
+        "norm2": 29736604.51229098
+      }
+    },
+    {
+      "geometry": "blocks",
+      "version": "candidate",
+      "min_available_host_mib": 745,
+      "accepted": true,
+      "pause_events": 0,
+      "samples_ms": [
+        2.057034376775846,
+        2.064990625513019,
+        2.036421872617211,
+        2.020243751758244,
+        2.005218750127824
+      ],
+      "median_ms": 2.036421872617211,
+      "peak_rss_mib": 682.296875,
+      "peak_allocated_mib": 232.70703125,
+      "peak_reserved_mib": 248.0,
+      "live_mib": 229.0458984375,
+      "wddm_dedicated_mib": 356.80078125,
+      "steps": 168,
+      "E": {
+        "sha256": "78be0d1b8c3fe2d4390f65ff78893fc809e9f861422e78ce5c4b1ffd2d0e0dba",
+        "max_abs": 6.468337059020996,
+        "norm2": 26033446.836061172
+      },
+      "H": {
+        "sha256": "a5ba8991eaad59cd057eaf610f5f0bf29cfb8e6c7dc39a258956d6efceafc67e",
+        "max_abs": 7.664624214172363,
+        "norm2": 29736604.51229098
+      }
+    },
+    {
+      "geometry": "blocks",
+      "version": "candidate",
+      "min_available_host_mib": 1007,
+      "accepted": true,
+      "pause_events": 0,
+      "samples_ms": [
+        2.0732156262965873,
+        2.066943750833161,
+        2.0605812496796716,
+        2.041359373833984,
+        2.0387937474879436
+      ],
+      "median_ms": 2.0605812496796716,
+      "peak_rss_mib": 661.375,
+      "peak_allocated_mib": 232.70703125,
+      "peak_reserved_mib": 248.0,
+      "live_mib": 229.0458984375,
+      "wddm_dedicated_mib": 356.80078125,
+      "steps": 168,
+      "E": {
+        "sha256": "78be0d1b8c3fe2d4390f65ff78893fc809e9f861422e78ce5c4b1ffd2d0e0dba",
+        "max_abs": 6.468337059020996,
+        "norm2": 26033446.836061172
+      },
+      "H": {
+        "sha256": "a5ba8991eaad59cd057eaf610f5f0bf29cfb8e6c7dc39a258956d6efceafc67e",
+        "max_abs": 7.664624214172363,
+        "norm2": 29736604.51229098
+      }
+    },
+    {
+      "geometry": "blocks",
+      "version": "baseline",
+      "min_available_host_mib": 585,
+      "accepted": true,
+      "pause_events": 1,
+      "samples_ms": [
+        2.124481248756638,
+        2.1559468732448295,
+        2.179200000682613,
+        2.166021877201274,
+        2.1996593750372995
+      ],
+      "median_ms": 2.166021877201274,
+      "peak_rss_mib": 661.55078125,
+      "peak_allocated_mib": 241.07763671875,
+      "peak_reserved_mib": 264.0,
+      "live_mib": 237.41650390625,
+      "wddm_dedicated_mib": 372.80078125,
+      "steps": 168,
+      "E": {
+        "sha256": "78be0d1b8c3fe2d4390f65ff78893fc809e9f861422e78ce5c4b1ffd2d0e0dba",
+        "max_abs": 6.468337059020996,
+        "norm2": 26033446.836061172
+      },
+      "H": {
+        "sha256": "a5ba8991eaad59cd057eaf610f5f0bf29cfb8e6c7dc39a258956d6efceafc67e",
+        "max_abs": 7.664624214172363,
+        "norm2": 29736604.51229098
+      }
+    },
+    {
+      "geometry": "guide",
+      "version": "baseline",
+      "min_available_host_mib": 751,
+      "accepted": true,
+      "pause_events": 0,
+      "samples_ms": [
+        2.233734372566687,
+        2.284665624756599,
+        2.263028123707045,
+        2.22046874841908,
+        2.1691093752451707
+      ],
+      "median_ms": 2.233734372566687,
+      "peak_rss_mib": 677.14453125,
+      "peak_allocated_mib": 213.96875,
+      "peak_reserved_mib": 228.0,
+      "live_mib": 213.91552734375,
+      "wddm_dedicated_mib": 336.80078125,
+      "steps": 168,
+      "E": {
+        "sha256": "064f98407949e252eef32b2c9ed18ef62b5bdadbeb797a17c4ba571e6cf544c5",
+        "max_abs": 0.9933648705482483,
+        "norm2": 3.362401016057418
+      },
+      "H": {
+        "sha256": "ebab2ee28de3c95057dc6f220d651db7262193fa1ff636308f35271b88135449",
+        "max_abs": 0.052637532353401184,
+        "norm2": 0.7341908017476543
+      }
+    },
+    {
+      "geometry": "guide",
+      "version": "candidate",
+      "min_available_host_mib": 246,
+      "accepted": false,
+      "pause_events": 1,
+      "samples_ms": [
+        2.045625002210727,
+        2.0747656271851156,
+        2.064512500510318,
+        2.0830281246162485,
+        2.072796873108018
+      ],
+      "median_ms": 2.072796873108018,
+      "peak_rss_mib": 676.65234375,
+      "peak_allocated_mib": 213.9453125,
+      "peak_reserved_mib": 228.0,
+      "live_mib": 213.87744140625,
+      "wddm_dedicated_mib": 336.80078125,
+      "steps": 168,
+      "E": {
+        "sha256": "064f98407949e252eef32b2c9ed18ef62b5bdadbeb797a17c4ba571e6cf544c5",
+        "max_abs": 0.9933648705482483,
+        "norm2": 3.362401016057418
+      },
+      "H": {
+        "sha256": "ebab2ee28de3c95057dc6f220d651db7262193fa1ff636308f35271b88135449",
+        "max_abs": 0.052637532353401184,
+        "norm2": 0.7341908017476543
+      }
+    },
+    {
+      "geometry": "guide",
+      "version": "candidate",
+      "min_available_host_mib": 428,
+      "accepted": false,
+      "pause_events": 1,
+      "samples_ms": [
+        2.4155843748303596,
+        2.1721500015701167,
+        2.1221531242190395,
+        2.1502843737835065,
+        2.120271874446189
+      ],
+      "median_ms": 2.1502843737835065,
+      "peak_rss_mib": 677.23046875,
+      "peak_allocated_mib": 213.9453125,
+      "peak_reserved_mib": 228.0,
+      "live_mib": 213.87744140625,
+      "wddm_dedicated_mib": 336.80078125,
+      "steps": 168,
+      "E": {
+        "sha256": "064f98407949e252eef32b2c9ed18ef62b5bdadbeb797a17c4ba571e6cf544c5",
+        "max_abs": 0.9933648705482483,
+        "norm2": 3.362401016057418
+      },
+      "H": {
+        "sha256": "ebab2ee28de3c95057dc6f220d651db7262193fa1ff636308f35271b88135449",
+        "max_abs": 0.052637532353401184,
+        "norm2": 0.7341908017476543
+      }
+    },
+    {
+      "geometry": "guide",
+      "version": "baseline",
+      "min_available_host_mib": 1179,
+      "accepted": true,
+      "pause_events": 0,
+      "samples_ms": [
+        2.3796562491043005,
+        2.2726968745701015,
+        2.1553062506427523,
+        2.131031251337845,
+        2.0919468770443927
+      ],
+      "median_ms": 2.1553062506427523,
+      "peak_rss_mib": 677.26953125,
+      "peak_allocated_mib": 213.96875,
+      "peak_reserved_mib": 228.0,
+      "live_mib": 213.91552734375,
+      "wddm_dedicated_mib": 336.80078125,
+      "steps": 168,
+      "E": {
+        "sha256": "064f98407949e252eef32b2c9ed18ef62b5bdadbeb797a17c4ba571e6cf544c5",
+        "max_abs": 0.9933648705482483,
+        "norm2": 3.362401016057418
+      },
+      "H": {
+        "sha256": "ebab2ee28de3c95057dc6f220d651db7262193fa1ff636308f35271b88135449",
+        "max_abs": 0.052637532353401184,
+        "norm2": 0.7341908017476543
+      }
+    }
+  ]
+}

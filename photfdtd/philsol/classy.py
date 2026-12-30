@@ -12,61 +12,28 @@ class phil_class:
         self.P = None
         self.mats = None
 
-        if x_max == None and y_max == None:
-            if dx != None and dy != None:
-                self.dx = dx
-                self.dy = dy
-                self.x = np.array(range(self.num_x)) * self.dx
-                self.y = np.array(range(self.num_y)) * self.dy
-            else:
-                raise Exception('Gonna need some dimensions yo!')
-
-        if dx == None and dy == None:
-            if x_max != None and y_max != None:
-                '''
-               self.dx = dx
-               self.dy = dy
-               self.x = bd.array(range(self.num_x)) * self.dx
-               self.y = bd.array(range(self.num_y)) * self.dy
-               '''
-                self.dx = x_max / float(self.num_x - 1)
-                self.dy = y_max / float(self.num_x - 1)
-            else:
-                raise Exception('Gonna need some dimensions yo!')
+        if (dx is None) != (dy is None):
+            raise ValueError("Supply both transverse cell spacings")
+        if dx is None:
+            if x_max is None or y_max is None or min(self.num_x,self.num_y) < 2:
+                raise ValueError("Supply dx,dy or both transverse spans")
+            dx = x_max / (self.num_x-1)
+            dy = y_max / (self.num_y-1)
+        self.dx, self.dy = dx, dy
+        self.x = np.arange(self.num_x)*dx
+        self.y = np.arange(self.num_y)*dy
 
     def build_stuff(self, x_bound=None, y_bound=None, kx_bloch=0, ky_bloch=0, matrices=None):
-
-        if matrices == None:
-            self.P, _ = ps.core.eigen_build(self.k0,
-                                            self.n,
-                                            self.dx,
-                                            self.dy,
-                                            x_boundary=x_bound,
-                                            y_boundary=y_bound
-                                            )
-
-        else:
-            self.P, self.mats = ps.core.eigen_build(self.k0,
-                                                    self.n,
-                                                    self.dx,
-                                                    self.dy,
-                                                    x_boundary=x_bound,
-                                                    y_boundary=y_bound
-                                                    )
+        if kx_bloch or ky_bloch:
+            raise ValueError("This solver supports only zero-phase periodic boundaries")
+        self.P, self.mats = ps.core.eigen_build(
+            self.k0,self.n,self.dx,self.dy,
+            x_boundary_low=x_bound,x_boundary_high=x_bound,
+            y_boundary_low=y_bound,y_boundary_high=y_bound)
 
     def solve_stuff(self, neigs, beta_trial, extra_fields=None):
-        '''
-        Function to pass object to solver with the option of constructing the 
-        ez and h feilds
-        '''
-
-        # some insults if everything isn't set up
-        if self.P == None:
-            print("Build your eigenproblem you idiot")
-
-        if self.mats == None:
-            print('Remember to build with extra matrices')
-
+        if self.P is None:
+            raise ValueError("Call build_stuff before solving")
         self.Eigs = neigs
         self.beta, self.Ex, self.Ey = ps.solve.solve(self.P,
                                                      beta_trial,

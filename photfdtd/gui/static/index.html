@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>photfdtd · 光子仿真工作台</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:,">
+<script defer src="/i18n.js"></script>
+<script defer src="/scene.js"></script>
+<script defer src="/catalog.js"></script>
+<script defer src="/analysis.js"></script>
+<script defer src="/results.js"></script>
+<script defer src="/modes.js"></script>
+<script defer src="/storage.js"></script>
+<script defer src="/layout.js"></script>
+<script defer src="/smatrix.js"></script>
+<script defer src="/mesh.js"></script>
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">photfdtd</div>
+  <label id="project-name" class="project" title="重命名项目"><input id="project" aria-label="项目名称" maxlength="80"><i data-icon="edit"></i></label>
+  <nav>
+    <button id="model-tab" class="current" aria-current="page" aria-controls="model" data-icon="cube">建模</button>
+    <button id="results-tab" aria-controls="results" data-icon="chart">结果</button>
+  </nav>
+  <div class="actions">
+    <button id="storage" title="保存目录" aria-haspopup="dialog" data-icon="disk"></button>
+    <button id="locale" title="Switch to English" data-icon="globe"><span>EN</span></button>
+    <button id="new-project" data-icon="plus" title="新建空白项目">新建</button>
+    <button id="open" data-icon="open" title="导入 JSON 项目">导入</button>
+    <input id="file" type="file" accept=".json,application/json" hidden>
+    <button id="save" data-icon="download" title="导出 JSON 项目">导出</button>
+    <button id="gds-open" title="导入或导出 GDSII 版图" aria-haspopup="dialog" disabled>GDS</button>
+    <button id="mode-run" hidden disabled class="primary">求解本征模</button>
+    <button id="run" class="primary" data-icon="play" disabled>运行仿真</button>
+  </div>
+</header>
+<main id="model">
+  <aside>
+    <section class="structure">
+      <div class="title"><h2>模型结构</h2>
+        <div class="insert-buttons"><button id="examples" data-icon="layers" aria-haspopup="dialog">示例</button>
+        <button id="add" class="tint" data-icon="plus" aria-haspopup="dialog">添加</button></div>
+      </div>
+      <div id="tree"></div>
+    </section>
+    <section class="properties">
+      <div class="title"><h2>属性<span id="property-item"></span></h2>
+        <div class="segments" id="units"><button class="active" data-unit="1" aria-pressed="true">格点</button><button data-unit="nm" aria-pressed="false">nm</button></div>
+      </div>
+      <div id="fields"></div>
+    </section>
+  </aside>
+  <div class="workspace">
+    <section id="mode-strip" hidden>
+      <div id="mode-tabs" class="segments"></div>
+      <div id="mode-history"></div>
+    </section>
+    <div id="viewport">
+      <canvas id="scene" tabindex="0" aria-label="三维模型。拖动旋转，Shift 加拖动平移，滚轮缩放，双击复位。"></canvas>
+      <div class="views floating" id="views">
+        <button class="active" data-view="3D" data-icon="cube" title="等轴测视图">3D</button>
+        <button data-view="XY" title="俯视">XY</button>
+        <button data-view="XZ" title="正视">XZ</button>
+        <button data-view="YZ" title="侧视">YZ</button>
+      </div>
+      <div class="tools floating">
+        <button id="grid-toggle" data-icon="grid" title="显示网格" aria-pressed="true"></button>
+        <button id="tags-toggle" data-icon="tag" title="显示名称与尺寸" aria-pressed="true"></button>
+        <button id="pml-toggle" data-icon="layers" title="显示 PML 吸收层" aria-pressed="false"></button>
+        <span class="divider"></span>
+        <button id="zoom-in" data-icon="plus" title="放大"></button>
+        <button id="zoom-out" data-icon="minus" title="缩小"></button>
+        <button id="fit" data-icon="fit" title="适应视口"></button>
+        <button id="expand" data-icon="expand" title="展开视口" aria-pressed="false"></button>
+      </div>
+      <div id="view-options" hidden>
+        <span id="model-kind"></span>
+        <div id="display" class="segments">
+          <button data-display="outline">设计轮廓</button><button data-display="cells">求解网格</button>
+        </div>
+      </div>
+      <button id="preview-note" type="button" aria-live="polite" hidden></button>
+      <div id="hover" hidden></div>
+    </div>
+    <section id="mode-workspace" hidden>
+      <div id="mode-toolbar" class="result-toolbar"></div>
+      <div id="mode-figures"></div>
+      <div id="mode-metrics"></div>
+    </section>
+    <section id="mode-note" role="status" hidden></section>
+    <section id="solver"></section>
+  </div>
+</main>
+<main id="results" hidden>
+  <aside>
+    <div class="title"><h2>仿真记录</h2><button id="refresh" data-icon="reload" title="刷新记录"></button></div>
+    <div id="history"></div>
+    <div id="details"></div>
+  </aside>
+  <div class="workspace">
+    <div id="run-heading" hidden>
+      <h2 id="run-name"></h2>
+      <button id="restore" type="button" class="tint" data-icon="cube">载入此模型</button>
+    </div>
+    <div id="analysis-bar" hidden></div>
+    <div id="analysis-notice" role="status" hidden></div>
+    <div id="output"></div>
+  </div>
+</main>
+<footer>
+  <span id="status" role="status">正在连接</span>
+  <progress hidden id="progress" aria-labelledby="status" max="100" value="0"></progress>
+  <span id="stats"></span>
+  <span id="hint">拖动旋转　 Shift + 拖动平移　 滚轮缩放</span>
+</footer>
+<div id="message" role="alert" hidden></div>
+<dialog id="local-mesh" aria-labelledby="local-title">
+  <div class="title"><h2 id="local-title"></h2><button id="local-close" data-icon="close"></button></div>
+  <div id="local-content">
+    <div id="local-notes"></div>
+    <div id="local-rules"></div>
+    <div class="actions"><button id="local-clear"></button><button id="local-add" class="tint"></button></div>
+    <div id="local-plan"></div>
+  </div>
+  <div id="local-status" role="status"></div>
+  <div class="actions"><button id="local-preview" class="tint"></button><button id="local-apply" class="primary" disabled></button></div>
+</dialog>
+<dialog id="sm-dialog" aria-labelledby="sm-title">
+  <div class="title"><h2 id="sm-title">S</h2><button id="sm-close" data-icon="close"></button></div>
+  <div id="sm-editor"></div>
+  <div class="actions"><span id="sm-status" role="status"></span>
+    <button id="sm-check" class="tint"></button><button id="sm-start" class="primary"></button>
+  </div>
+</dialog>
+<dialog id="gds-dialog" aria-labelledby="gds-title">
+  <div class="title"><h2 id="gds-title">GDSII</h2>
+    <div class="segments">
+      <button id="gds-in">导入</button><button id="gds-out">导出</button>
+    </div>
+    <button id="gds-close" data-icon="close" title="关闭"></button>
+  </div>
+  <input type="file" id="gds-file" accept=".gds,.gdsii,.strm" hidden>
+  <input type="file" id="gds-map-file" accept=".json,application/json" hidden>
+  <div id="gds-body"></div>
+  <div class="gds-footer">
+    <div id="gds-status" role="status"></div>
+    <button id="gds-cancel">取消</button>
+    <button id="gds-apply" class="primary"></button>
+  </div>
+</dialog>
+<dialog id="storage-dialog" aria-labelledby="storage-title">
+  <h2 id="storage-title">保存目录</h2>
+  <p id="storage-info"></p>
+  <div class="storage-row">
+    <input id="storage-path" aria-label="保存目录" autocomplete="off" spellcheck="false" maxlength="4096">
+    <button id="storage-browse" class="tint" data-icon="open">浏览</button>
+  </div>
+  <div id="storage-browser" hidden>
+    <div id="storage-nav"></div>
+    <div id="storage-list"></div>
+  </div>
+  <div id="storage-space"></div>
+  <p id="storage-error" role="alert"></p>
+  <p id="storage-hint"></p>
+  <div class="actions">
+    <button id="storage-reset">恢复默认</button>
+    <button id="storage-cancel">取消</button>
+    <button id="storage-save" class="primary">保存设置</button>
+  </div>
+</dialog>
+<dialog id="recipe" aria-labelledby="recipe-title">
+  <form id="recipe-form">
+    <h2 id="recipe-title"></h2>
+    <label class="row">名称<input id="recipe-name" type="text" maxlength="80" required></label>
+    <div id="recipe-fields"></div>
+    <div id="recipe-preview" aria-live="polite"></div>
+    <div class="actions">
+      <button id="recipe-rerun" type="button" class="tint" hidden></button>
+      <button id="recipe-cancel" type="button">取消</button>
+      <button id="recipe-save" type="submit" class="primary"></button>
+    </div>
+  </form>
+</dialog>
+<dialog id="blank" aria-labelledby="blank-title">
+  <form id="blank-form">
+    <h2 id="blank-title">新建空白项目</h2>
+    <label class="row">项目名称<input id="blank-name" required maxlength="80"></label>
+    <label class="row">维度<select id="blank-rank"><option value="2">2D · XY</option><option value="3">3D · XYZ</option></select></label>
+    <label class="row">网格步长<span class="suffix"><input id="blank-dx" required type="number" value="30" min="0.01" max="1000000" step="any"><span>nm</span></span></label>
+    <div class="triple">
+      <label><span>X</span><input id="blank-x" required aria-label="X" type="number" min="3" value="256"></label>
+      <label><span>Y</span><input id="blank-y" required aria-label="Y" type="number" min="3" value="128"></label>
+      <label><span>Z</span><input id="blank-z" required aria-label="Z" type="number" min="3" value="1" disabled></label>
+    </div>
+    <p id="blank-summary" class="help" aria-live="polite"></p>
+    <div class="actions"><button type="button" id="blank-cancel">取消</button><button type="submit" class="primary">创建</button></div>
+  </form>
+</dialog>
+<dialog id="catalog" aria-labelledby="catalog-title">
+  <div class="title"><h2 id="catalog-title">添加模型元素</h2><button id="catalog-close" data-icon="close" title="关闭"></button></div>
+  <div class="catalog-bar"><span id="catalog-hint" hidden>示例将作为独立项目打开</span><div id="catalog-tabs" class="segments"></div>
+    <input id="catalog-search" type="search" placeholder="查找器件、光源或探测器" aria-label="搜索模型元素">
+  </div>
+  <div id="add-menu"></div>
+</dialog>
+<dialog id="memory-check" role="alertdialog" aria-labelledby="memory-title" aria-describedby="memory-project memory-budget memory-warning memory-protection">
+  <h2 id="memory-title"></h2>
+  <p id="memory-project"></p>
+  <div id="memory-budget"></div>
+  <p id="memory-warning"></p>
+  <p id="memory-protection"></p>
+  <div class="actions">
+    <button id="memory-cancel" autofocus type="button">取消</button>
+    <button id="memory-accept" type="button" class="primary"></button>
+  </div>
+</dialog>
+<dialog id="confirm" aria-labelledby="question" aria-describedby="description">
+  <form method="dialog">
+    <h2 id="question"></h2><p id="description"></p>
+    <div class="actions"><button value="no" autofocus>取消</button><button class="primary" id="accept" value="yes">确定</button></div>
+  </form>
+</dialog>
+</body>
+</html>

@@ -5,11 +5,17 @@ from math import sin, cos, sqrt, log, exp
 from numpy import pi
 
 # For Hanning window pulses
-def hanning(f, t, n):
-    return (1 / 2) * (1 - cos(f * t / n)) * (sin(f * t))
+def hanning(f, t, n, phase_shift=0.0):
+    """n-cycle Hann-windowed sine, with f in Hz, t in s and phase in rad."""
+    if n <= 0 or f <= 0:
+        raise ValueError("Hann pulse cycles and frequency must be positive")
+    if t < 0 or t >= n / f:
+        return 0.0
+    omega_t = 2 * pi * f * t
+    return 0.5 * (1 - cos(omega_t / n)) * sin(omega_t + phase_shift)
 
 # 添加于 2023.5.14
-def pulse_oscillation(frequency, t, pulselength, offset):
+def pulse_oscillation(frequency, t, pulselength, offset, phase_shift=0.0):
     """
     标准高斯脉冲
     https://optics.ansys.com/hc/en-us/articles/360034382854-Plane-wave-and-beam-source-Simulation-object
@@ -21,8 +27,10 @@ def pulse_oscillation(frequency, t, pulselength, offset):
     :return:
     """
     w_center = frequency * 2 * pi # 中心波长
-    delta_t = pulselength / (2 * sqrt(2 * log(2))) # sigma
-    return sin(-w_center * (t - offset)) * exp(-(t - offset) ** 2 / 2 / delta_t ** 2)
+    if pulselength <= 0:
+        raise ValueError("Gaussian power FWHM must be positive")
+    return sin(-w_center * (t - offset) + phase_shift) * exp(
+        -2 * log(2) * ((t - offset) / pulselength) ** 2)
 
 """
 

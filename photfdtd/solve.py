@@ -30,7 +30,7 @@ class Solve:
         :param grid: photfdtd.fdtd.grid
         :param: axis: 哪个轴的截面
         :param: axis_index/index: index of the axis choosed 轴上哪点
-        :param: filepath: 保存图片的文件夹
+        :param: filepath: 保存图片的文件夹，省略时跟随 grid.folder
         '''
         self.grid = grid._grid
         self.axis = axis.lower()
@@ -38,17 +38,21 @@ class Solve:
             raise ValueError('Parameter "axis" should be x, y or z!')
         self.index = index if axis_index is None else axis_index
         self.filepath = filepath or grid.folder
+        if self.filepath is None:
+            from ._paths import new_output_dir
+            self.filepath = new_output_dir("modes")
         section = [slice(None)] * 3
         section["xyz".index(self.axis)] = self.index
         self._section = tuple(section)
         self._geometry = None
+        self._check_section_materials()
         if hasattr(self.grid, "inverse_permittivity_region"):
             section_data = self.grid.inverse_permittivity_region(self._section)
         else:
             section_data = self.grid.inverse_permittivity[self._section]
         self.n = self._indices(section_data)
         self.x, self.y = self.n.shape[:2]
-        self._transposed = False
+        self.transverse = tuple(i for i in range(3) if i != "xyz".index(self.axis))
         if self.axis == "z":
             self.dx = self.grid.grid_spacing_x * 1e6
             self.dy = self.grid.grid_spacing_y * 1e6
@@ -56,15 +60,46 @@ class Solve:
             self.dx = self.grid.grid_spacing_x * 1e6
             self.dy = self.grid.grid_spacing_z * 1e6
         elif self.axis == "x":
-            self.dx = self.grid.grid_spacing_z * 1e6
-            self.dy = self.grid.grid_spacing_y * 1e6
+            self.dx = self.grid.grid_spacing_y * 1e6
+            self.dy = self.grid.grid_spacing_z * 1e6
+
+    def _check_section_materials(self):
+        """The FDE operator accepts diagonal epsilon and unit relative mu.
+
+        An FDTD conductivity correction is not a refractive index. Reject
+        it only when it affects the chosen section. Never materialize a
+        broadcast magnetic volume just to inspect one plane.
+        """
+        g = self.grid
+        def differs(value, reference):
+            if getattr(value, "ndim", 0) >= 3:
+                value = value[self._section]
+            return bool((value != reference).any()) if hasattr(value, "ndim") else value != reference
+
+        mu = getattr(g, "_inverse_permeability", None)
+        if mu is None:
+            mu = getattr(g, "inverse_permeability", 1.)
+        if differs(mu, 1.):
+            raise ValueError("FDE requires unit relative permeability on the selected plane")
+        decay = getattr(g, "_gui_decay", None)
+        loss = decay is not None and differs(decay, 1.)
+        normal = "xyz".index(self.axis)
+        for obj in getattr(g, "_losses", ()):
+            where = obj.region[normal]
+            location = self.index % g.shape[normal]
+            if where.start <= location < where.stop:
+                values = obj.absorption_factor.take(location-where.start, axis=normal) if isinstance(
+                    obj.absorption_factor, np.ndarray) else obj.absorption_factor.select(normal, location-where.start)
+                loss |= bool((values != 0).any())
+        if loss:
+            raise ValueError("FDTD conductivity cannot be treated as lossless. Supply an explicit complex "
+                             "index at the requested wavelength to philsol.eigen_build")
 
     @staticmethod
     def _indices(inverse_permittivity):
         if hasattr(inverse_permittivity, "detach"):
             inverse_permittivity = inverse_permittivity.detach().cpu().numpy()
-        # Keep the established float16 index quantization for real materials.
-        dtype = np.complex128 if np.iscomplexobj(inverse_permittivity) else np.float16
+        dtype = np.complex128 if np.iscomplexobj(inverse_permittivity) else np.float64
         result = np.array(inverse_permittivity, dtype=dtype, copy=True)
         np.divide(1, result, out=result)
         return np.sqrt(result, out=result)
@@ -75,8 +110,6 @@ class Solve:
         if self._geometry is None:
             self._geometry = self._indices(self.grid.inverse_permittivity)
             plane = self._geometry[self._section]
-            if self._transposed:
-                plane = plane.swapaxes(0, 1)
             plane[...] = self.n
             self.n = plane
         return self._geometry
@@ -85,17 +118,9 @@ class Solve:
     def geometry(self, value):
         self._geometry = value
 
-    def _orient_section(self):
-        # Match the solver's historical ordering without requiring plot() or
-        # accidentally flipping the axes a second time on repeated plots.
-        if not self._transposed:
-            self.n = self.n.swapaxes(0, 1)
-            self._transposed = True
-
     def plot(self):
         """Plot the refractive index of the selected section."""
-        self._orient_section()
-        plt.imshow(self.n[:, :, 0].real, cmap=cm.jet, origin="lower",
+        plt.imshow(self.n[:, :, 0].real.T, cmap=cm.jet, origin="lower",
                    extent=[0, self.x * self.dx, 0, self.y * self.dy])
         plt.clim([np.amin(self.n.real), np.amax(self.n.real)])
         # plt.xlim((0, self.n.shape[0] * self.grid.grid_spacing * 1e6))
@@ -113,6 +138,7 @@ class Solve:
         plt.title("refractive_index_real")
         # 保存图片
         image_name = f"index_{self.axis}={self.index}.png"
+        os.makedirs(self.filepath, exist_ok=True)
         image_path = os.path.join(self.filepath, image_name)
 
         plt.savefig(fname=image_path)
@@ -132,7 +158,12 @@ class Solve:
                        background_index=None
                        ):
         """
-        调用phisol包，计算模式
+        Solve in the local transverse plane with exp(iβs−iωt).
+        Returned components use global XYZ, dimensionless E and Z0 H
+        with unit Eu/Ev vector norm. Arrays use the visible axes in XYZ
+        order. Spacing outputs are in μm, lam in m. The light-line filter
+        retains lossy candidates. Check PML convergence before inferring
+        a loss from 8.68589 * 2π * Im(neff) / lam in dB/m.
         @param lam: 波长（m）
         @param neff: 在neff周围计算模式
         @param neigs: 计算模式数
@@ -147,9 +178,13 @@ class Solve:
         @param background_index: Background refractive index, no need to set manually
         @return:
         """
-        self._orient_section()
+        if not np.isfinite(lam) or lam <= 0:
+            raise ValueError("Wavelength must be positive in metres")
         if background_index is None:
             background_index = self.grid.background_index
+        background_index = float(background_index)
+        if not np.isfinite(background_index) or background_index <= 0:
+            raise ValueError('Background index must be positive')
         if neff is None:
             neff = np.max(self.n)
         self.lam = lam * 1e6
@@ -162,14 +197,22 @@ class Solve:
         def width(boundary, value, axis):
             if boundary != "pml":
                 return 0
-            return self.grid._handle_distance(value or lam / 4, axis)
+            return self.grid._handle_distance(lam / 4 if value is None else value, axis)
 
         x_thickness_low = width(x_boundary_low, x_thickness_low, transverse[0])
         x_thickness_high = width(x_boundary_high, x_thickness_high, transverse[0])
         y_thickness_low = width(y_boundary_low, y_thickness_low, transverse[1])
         y_thickness_high = width(y_boundary_high, y_thickness_high, transverse[1])
 
-        P, matrices = ps.eigen_build(self.k, self.n, self.dx, self.dy,
+        # Keep the two visible slice axes in array order. Only the vector
+        # components change basis. H is axial, so an odd permutation
+        # requires a handedness sign when mapping it back to global XYZ.
+        normal = "xyz".index(self.axis)
+        axes = (*self.transverse, normal)
+        permutation = np.argsort(axes)
+        orientation = -1 if normal == 1 else 1
+        local_n = np.take(self.n, axes, axis=2) if normal != 2 else self.n
+        P, matrices = ps.eigen_build(self.k, local_n, self.dx, self.dy,
                                      x_boundary_low=x_boundary_low, y_boundary_low=y_boundary_low,
                                      x_thickness_low=x_thickness_low,
                                      y_thickness_low=y_thickness_low, x_boundary_high=x_boundary_high,
@@ -180,30 +223,32 @@ class Solve:
 
         del P
         indices = self.beta * self.lam / (2 * np.pi)
-        guided = (np.abs(indices.real) >= self.grid.background_index) & (np.abs(indices.imag) <= 1e-5)
+        # Do not mistake physical attenuation for a failed eigensolve.
+        # This light-line test selects candidates, not a leakage-loss bound.
+        guided = indices.real > background_index
         if not np.all(guided):
             self.beta = self.beta[guided]
             indices = indices[guided]
             Ex_field = Ex_field[guided]
             Ey_field = Ey_field[guided]
         self.effective_index = indices
-        print(f"{neigs - len(indices)} dispersion modes have been discarded")
+        if np.all(self.n.imag >= 0) and np.any(indices.imag < -1e-10):
+            import warnings
+            warnings.warn("Negative Im(neff) for passive media. Check mesh, exterior padding and PML "
+                          "convergence before interpreting attenuation", RuntimeWarning, stacklevel=2)
+        print(f"{neigs - len(indices)} modes at or below the background light line were discarded")
         print("neff=", self.effective_index)
 
         names = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
         fields = {name: [] for name in names}
         for beta, ex, ey in zip(self.beta, Ex_field, Ey_field):
             ez, hx, hy, hz = ps.construct.extra_feilds(self.k, beta, ex, ey, matrices)
-            # Keep the original transverse-component exchange in the public
-            # field convention, with the longitudinal field on the solve axis.
-            if self.axis == "x":
-                components = (ex, ez, ey, hx, hz, hy)
-            elif self.axis == "y":
-                components = (ez, ex, ey, hz, hx, hy)
-            else:
-                components = (ey, ex, ez, hy, hx, hz)
-            for name, vector in zip(names, components):
-                fields[name].append(vector.reshape(self.x, self.y))
+            local_e = (ex, ey, ez)
+            local_h = (hx, hy, hz)
+            for j, component in enumerate(permutation):
+                fields[names[j]].append(local_e[component].reshape(self.x, self.y, order="F"))
+                h = local_h[component] if orientation == 1 else -local_h[component]
+                fields[names[3+j]].append(h.reshape(self.x, self.y, order="F"))
 
         return {"number_of_modes": len(indices), "axis": self.axis,
                 "grid_spacing_x": self.dx, "grid_spacing_y": self.dy,
@@ -223,265 +268,79 @@ class Solve:
         :param number: number of arrows to draw, default is 0, which means no arrows
         :return: None
         '''
-        axis = data["axis"]
-        effective_index = data["effective_index"]
-        # the unit of dx and dy is um
-        dx = data["grid_spacing_x"]
-        dy = data["grid_spacing_y"]
-        lam = data["lam"]
-        # plot mode figures
-        for j in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
-            for i in range(data["number_of_modes"]):  # For each eigenvalue
-                plt.figure()
-                if content == "real_part":
-                    plot_matrix = np.transpose(data[j][i].real)
-                elif content == "amplitude":
-                    plot_matrix = np.transpose(abs(data[j][i]))
-                elif content == "imaginary_part":
-                    plot_matrix = np.transpose(data[j][i].imag)
-                elif content == "phase":
-                    plot_matrix = np.transpose(np.angle(data[j][i]))
-
-                plt.imshow(plot_matrix, cmap=cm.jet, origin="lower",
-                           # 由于做了转置，所以这里要交换x， y
-                           extent=[0, plot_matrix.shape[1] * dx * 1e6,
-                                   0, plot_matrix.shape[0] * dy * 1e6])
-                # plt.axis("tight")
-                plt.clim([np.amin(plot_matrix), np.amax(plot_matrix)])
-                plt.colorbar()
-                if axis == "x":
-                    plt.xlabel('y/um')
-                    plt.ylabel('z/um')
-                elif axis == "y":
-                    plt.xlabel('x/um')
-                    plt.ylabel('z/um')
-                elif axis == "z":
-                    plt.xlabel('x/um')
-                    plt.ylabel('y/um')
-                formatted_neff = "{:.6f}".format(effective_index[i])
-                plt.title('%s_of_%s\n neff=%s' % (content, j, str(formatted_neff)))
-                # 保存图片
-                plt.tight_layout()
-                plt.savefig(fname='%s\\%s%d_%s_%s.png' % (filepath, 'mode', i + 1, content, j))
-                plt.close()
-
-        # Draw E/H intensity
-        for i in range(data["number_of_modes"]):
-            if axis == "x":
-                E_intensity = data["Ey"][i].real ** 2 + data["Ez"][i].real ** 2
-                H_intensity = data["Hy"][i].real ** 2 + data["Hz"][i].real ** 2
-                Ex = data["Ey"][i].real
-                Ey = data["Ez"][i].real
-            if axis == "y":
-                E_intensity = data["Ex"][i].real ** 2 + data["Ez"][i].real ** 2
-                H_intensity = data["Hx"][i].real ** 2 + data["Hz"][i].real ** 2
-                Ex = data["Ex"][i].real
-                Ey = data["Ez"][i].real
-            if axis == "z":
-                E_intensity = data["Ex"][i].real ** 2 + data["Ey"][i].real ** 2
-                H_intensity = data["Hx"][i].real ** 2 + data["Hy"][i].real ** 2
-                Ex = data["Ex"][i].real
-                Ey = data["Ey"][i].real
-            # 转置以匹配图像绘制的方式
-            E_intensity = np.transpose(E_intensity)
-            H_intensity = np.transpose(H_intensity)
-            Ex = np.transpose(Ex)
-            Ey = np.transpose(Ey)
-            # 绘制E强度图
-            plt.figure()
-            plt.imshow(E_intensity, cmap=cm.jet, origin="lower",
-                       # 由于做了转置，所以这里要交换x， y
-                       extent=[0, E_intensity.shape[1] * dx * 1e6,
-                               0, E_intensity.shape[0] * dy * 1e6])
-            plt.clim([np.amin(E_intensity), np.amax(E_intensity)])
-            plt.colorbar()
-            if axis == "x":
-                plt.xlabel('y/um')
-                plt.ylabel('z/um')
-            elif axis == "y":
-                plt.xlabel('x/um')
-                plt.ylabel('z/um')
-            elif axis == "z":
-                plt.xlabel('x/um')
-                plt.ylabel('y/um')
-            #设置标题，增加区分TE/TM模式判断
-            # TODO: 暂时用grid_spacing_x
-            TE_fraction = Solve.calculate_TEfraction(data["Ex"][i], data["Ey"][i], data["Ez"][i], data["axis"],data["grid_spacing_x"])
-            mode_type = "(TE)" if TE_fraction  >= 0.55 else "(TM)"
-            plt.title(f'E_intensity {mode_type}\nneff={effective_index[i]}')
-
-            #绘制表示电场方向的箭头
-            # 计算电场强度的最大值
-            max_intensity = np.amax(E_intensity)
-            # 使用最大值的 10% 作为阈值，可以根据需要调整这个比例
-            threshold = 0.1 * max_intensity
-            # 计算电场不为零的区域
-            non_zero_region = np.where(E_intensity > threshold)  # 找到电场强度大于某个阈值的区域
-            # 检查数组是否为空，以避免后续报错
-            if non_zero_region[0].size == 0:
-                print(f"Mode {i}: No regions with sufficient E_intensity.")
-                continue
-            # 计算电场不为零区域的边界
-            min_y, max_y = np.min(non_zero_region[0]), np.max(non_zero_region[0])
-            min_x, max_x = np.min(non_zero_region[1]), np.max(non_zero_region[1])
-            # 生成箭头放置的点
-            x_points = np.linspace(min_x, max_x, int(np.sqrt(number)), dtype=int)
-            y_points = np.linspace(min_y, max_y, int(np.sqrt(number)), dtype=int)
-            # 确定最大箭头长度和宽度，并确保矩形波导和光纤箭头的一致性
-            fixed_grid_points = 125#固定的网格点
-            if dx<100e-9:# todo:在实现非均匀网格时，这个地方的代码想要修改
-                # 暂时用dx
-                arrow_length = fixed_grid_points * dx * 6e4
-            elif dx>400e-9:
-                arrow_length = fixed_grid_points * dx * 2e5
-            else:
-                arrow_length = fixed_grid_points * dx * 8e4
-            max_arrow_scale = 1 / arrow_length  #确保max_arrow_scale = 0.08
-            max_arrow_width = 0.008
-            # 绘制均匀间隔的矢量箭头
-            for y in y_points:
-                for x in x_points:
-                    Ex_val = Ex[y, x]
-                    Ey_val = Ey[y, x]
-                    magnitude = np.sqrt(Ex_val ** 2 + Ey_val ** 2)
-
-                    if E_intensity[y, x] > threshold:
-                        # 根据相对电场强度比例调整箭头长度和宽度
-                        relative_intensity = E_intensity[y, x] / max_intensity
-                        arrow_scale = max_arrow_scale / relative_intensity if relative_intensity > 0 else max_arrow_scale
-                        arrow_width = max_arrow_width * relative_intensity
-                        if magnitude > 0:
-                            Ex_val_normalized = Ex_val / magnitude
-                            Ey_val_normalized = Ey_val / magnitude
-                        else:
-                            Ex_val_normalized = 0
-                            Ey_val_normalized = 0
-
-                        #绘制箭头，scale掌管箭头整体长度，width掌管箭头宽度
-                        plt.quiver(x * dx * 1e6, y * dy * 1e6,
-                                   Ex_val_normalized, Ey_val_normalized,
-                                   angles='xy', scale_units='xy', scale=arrow_scale, width=arrow_width,
-                                   color='white', pivot='middle')
-
-            # 保存图片
-            plt.savefig(fname='%s\\%s%d_E_intensity.png' % (filepath, 'mode', i + 1))
-            plt.close()
-
-            # 绘制H强度图
-            plt.figure()
-            plt.imshow(H_intensity, cmap=cm.jet, origin="lower",
-                       # 由于做了转置，所以这里要交换x， y
-                       extent=[0, H_intensity.shape[1] * dx * 1e6,
-                               0, H_intensity.shape[0] * dy * 1e6])
-            plt.clim([np.amin(H_intensity), np.amax(H_intensity)])
-            plt.colorbar()
-            if axis == "x":
-                plt.xlabel('y/um')
-                plt.ylabel('z/um')
-            elif axis == "y":
-                plt.xlabel('x/um')
-                plt.ylabel('z/um')
-            elif axis == "z":
-                plt.xlabel('x/um')
-                plt.ylabel('y/um')
-            plt.title('H_intensity, neff=%s' % (str(effective_index[i])))
-            # 保存图片
-            plt.savefig(fname='%s\\%s%d_H_intensity.png' % (filepath, 'mode', i + 1))
-            plt.close()
-
-        # power = 0.5*integrate(real(Pz), [1,2], x, y)
-        # https://innovationspace.ansys.com/forum/forums/topic/how-to-find-power-density-of-any-mode-in-mode-solution/
-        # energy intensity
-        # https://optics.ansys.com/hc/en-us/articles/360034395354-Calculating-the-effective-mode-area-of-a-waveguide-mode
-
-        # Draw neff plot
-        # plt.plot(bd.linspace(1, len(effective_index), len(effective_index)), effective_index.real, label='Line',
-        #          marker="o")
-        # plt.title('neff plot')
-        # plt.xticks(bd.arange(1, len(effective_index), 1))
-        # plt.xlabel('mode')
-        # plt.savefig(fname='%s\\%s.png' % (filepath, 'neff_plot'))
-        # plt.close()
-
-        # Draw loss plot
-        # loss = -20 * bd.log10(bd.e ** (-2 * bd.pi * effective_index.imag / lam))
-        # plt.plot(bd.linspace(1, len(effective_index), len(effective_index)), loss, label='Line',
-        #          marker="o")
-        # plt.title('loss plot')
-        # plt.xticks(bd.arange(1, len(effective_index), 1))
-        # plt.xlabel('mode')
-        # plt.ylabel('dB/m')
-        # plt.savefig(fname='%s\\%s.png' % (filepath, 'loss_plot'))
-        # plt.close()
+        axis = str(data["axis"])
+        transverse = "xyz".replace(axis, "")
+        dx, dy = data["grid_spacing_x"], data["grid_spacing_y"]  # μm
+        choices = {"real_part":np.real,"amplitude":np.abs,"imaginary_part":np.imag,"phase":np.angle}
+        if content not in choices or number < 0:
+            raise ValueError("Invalid field view or arrow count")
+        os.makedirs(filepath,exist_ok=True)
+        for i, neff in enumerate(data["effective_index"]):
+            def picture(values, title, suffix, arrows=None):
+                fig, ax = plt.subplots()
+                extent = (0, values.shape[0]*dx, 0, values.shape[1]*dy)
+                image = ax.imshow(values.T, cmap=cm.jet, origin="lower", extent=extent)
+                fig.colorbar(image, ax=ax)
+                ax.set(xlabel=transverse[0]+"/μm", ylabel=transverse[1]+"/μm",
+                       title=f"{title}\n neff={neff:.6f}")
+                if arrows is not None and number:
+                    side = max(1,int(np.sqrt(number)))
+                    step = tuple(max(1,int(np.ceil(n/side))) for n in values.shape)
+                    u,v = arrows
+                    rows = np.arange(0,len(u),step[0])
+                    cols = np.arange(0,u.shape[1],step[1])
+                    pick = np.ix_(rows,cols)
+                    ax.quiver((rows+.5)*dx,(cols+.5)*dy,u[pick].T,v[pick].T,
+                              angles="xy", color="white",pivot="middle")
+                fig.tight_layout()
+                fig.savefig(path.join(filepath, f"mode{i+1}_{suffix}.png"))
+                plt.close(fig)
+            for key in ("Ex","Ey","Ez","Hx","Hy","Hz"):
+                picture(choices[content](data[key][i]), f"{content} of {key}", content+"_"+key)
+            for family in "EH":
+                intensity = sum(np.abs(data[family+a][i])**2 for a in "xyz")
+                arrows = None
+                label = "|Z0 H|²"
+                if family == "E":
+                    x,y = (data["E"+a][i] for a in transverse)
+                    peak = max((x,y),key=lambda arr: np.max(abs(arr)))
+                    phase = np.exp(-1j*np.angle(peak.flat[np.argmax(abs(peak))]))
+                    arrows = (np.real(x*phase),np.real(y*phase))
+                    fraction = Solve.calculate_TEfraction(*(data["E"+a][i] for a in "xyz"),axis,dx)
+                    label = f"|E|² · E{transverse[0]} transverse fraction {fraction:.1%}"
+                picture(intensity,label,family+"_intensity",arrows)
 
     @staticmethod
     def save_mode(folder, dic, index: int = None, format: str = "npz"):
-        """
-        Save result
-        @param folder: folder path to save data
-        @param dic: dic from calculate_mode()
-        @param index: mode index to save
-        @param format: "npz" or "txt"
-        """
-        # 保存计算的模式
-        if not index:
-            data = dic
-            if format == "npz":
-                np.savez(path.join(folder, "saved_modes"), **data)
-            elif format == "txt":
-                # 打开文件，以写入模式打开，如果文件不存在则创建
-                import os
-                filepath = folder + "/saved_modes.txt"
-                os.makedirs(os.path.dirname(filepath), exist_ok=True)
-                # 将字典的键和值转换为列表
-                keys = list(data.keys())
-                values = list(data.values())
-
-                # 创建一个 NumPy 数组，保存键和值
-                data = np.array([keys, values], dtype=object).T
-                np.set_printoptions(threshold=np.inf)
-                # 保存为文本文件
-                np.savetxt(filepath, data, fmt='%s')
-                np.set_printoptions()
-                print("txt has been saved")
-        elif index:
-            # 字典是可变对象，在函数内部修改dic会同时修改函数外的dic
-            data = {}
-            for i in ("number_of_modes", "axis", "grid_spacing_x", "grid_spacing_y", "lam"):
-                data[i] = dic[i]
-            for i in ("effective_index", "Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
-                data[i] = dic[i][index]
-
-            if format == "npz":
-                np.savez(path.join(folder, "saved_modes"), **data)
-            elif format == "txt":
-                # 打开文件，以写入模式打开，如果文件不存在则创建
-                import os
-                filepath = folder + "/saved_modes.txt"
-                os.makedirs(os.path.dirname(filepath), exist_ok=True)
-                # 将字典的键和值转换为列表
-                keys = list(data.keys())
-                values = list(data.values())
-
-                # 创建一个 NumPy 数组，保存键和值
-                data = np.array([keys, values], dtype=object).T
-                np.set_printoptions(threshold=np.inf)
-                # 保存为文本文件
-                np.savetxt(filepath, data, fmt='%s')
-                np.set_printoptions()
-                print("txt has been saved")
+        """Save the legacy keys, keeping a mode axis even for index zero."""
+        data = dict(dic)
+        if index is not None:
+            for key in ("effective_index","Ex","Ey","Ez","Hx","Hy","Hz"):
+                data[key] = np.asarray(dic[key])[[index]]
+            data["number_of_modes"] = 1
+        os.makedirs(folder, exist_ok=True)
+        if format == "npz":
+            np.savez(path.join(folder, "saved_modes"), **data)
+        elif format == "txt":
+            with np.printoptions(threshold=np.inf):
+                with open(path.join(folder,"saved_modes.txt"),"w",encoding="utf8") as stream:
+                    for key,value in data.items():
+                        stream.write(f"{key} {value}\n")
+        else:
+            raise ValueError("Expected npz or txt")
 
     @staticmethod
     def read_mode(folder):
-        if not folder.endswith("saved_modes.npz"):
-            folder = folder + "\\saved_modes.npz"
-        readings = np.load(folder, allow_pickle=True)
-        names = readings.files
-        data = {}
-        i = 0
-        for name in names:
-            data[name] = readings[name]
-            i += 1
+        filename = os.fspath(folder)
+        if not filename.endswith("saved_modes.npz"):
+            filename = path.join(filename, "saved_modes.npz")
+        with np.load(filename,allow_pickle=False) as readings:
+            data = dict(readings)
+        # Older single-mode archives omitted the leading axis.
+        if data["effective_index"].ndim == 0:
+            for key in ("effective_index","Ex","Ey","Ez","Hx","Hy","Hz"):
+                data[key] = data[key][None]
+            data["number_of_modes"] = 1
         return data
 
     @staticmethod

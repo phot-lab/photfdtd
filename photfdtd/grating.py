@@ -1,5 +1,5 @@
 from .tff import TFF
-from .directional_coupler import DirectionalCoupler
+from numbers import Integral
 
 
 class Grating(TFF):
@@ -22,11 +22,20 @@ class Grating(TFF):
                  name: str = "Grating",
                  priority: int = 1
                  ) -> None:
+        if axis not in ("x", "y", "z") or not 0 < duty_cyle < 1:
+            raise ValueError("Require axis x/y/z and duty in (0, 1)")
+        if not isinstance(n_periods, Integral) or n_periods < 1:
+            raise ValueError("Period count must be a positive integer")
+        spacing = getattr(grid._grid, "grid_spacing_" + axis)
+        cells = int(grid._handle_unit([period], spacing)[0])
+        high = round(cells * duty_cyle)
+        if not 0 < high < cells:
+            raise ValueError("Each part of a period must span at least one cell")
         super().__init__(xlength, ylength, zlength, x, y, z,
                          low_index=grid.background_index,
                          high_index=refractive_index,
-                         dl=(1 - duty_cyle) * period,
-                         dh=duty_cyle * period,
+                         dl=cells - high,
+                         dh=high,
                          layers=n_periods * 2,
                          axis=axis,
                          name=name,

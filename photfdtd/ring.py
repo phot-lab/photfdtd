@@ -39,18 +39,20 @@ class Ring(Waveguide):
             grid=None,
             priority: int = 1
     ) -> None:
+        g = grid._grid
+        outer_radius, width_s, width_r, gap = grid._handle_unit(
+            [outer_radius, width_s, width_r, gap], g.grid_spacing_x)
+        length, length_s = grid._handle_unit([length, length_s], g.grid_spacing_z)
+        diameter = round(outer_radius * 2 * g.grid_spacing_x / g.grid_spacing_z)
         if length_s is None:
-            length_s = outer_radius * 2 + length
-        outer_radius, width_s, width_r, length, gap, length_s = grid._handle_unit(
-            [outer_radius, width_s, width_r, length, gap, length_s],
-            grid_spacing=grid._grid.grid_spacing)
+            length_s = diameter + length
         ylength = grid._handle_unit([ylength], grid_spacing=grid._grid.grid_spacing_y)[0]
         self.outer_r = outer_radius
         self.length = length
         self.gap = gap
         self.direction = direction
         self.length_s = length_s
-        zlength = self.outer_r * 2 + self.length
+        zlength = diameter + self.length
         xlength = self.outer_r * 2
         if not width_r:
             self.width_r = width_s
@@ -66,9 +68,9 @@ class Ring(Waveguide):
         # Z, Y = bd.meshgrid(z, y, indexing="ij")  # indexing = 'ij'很重要
         #
 
-        delta_z = int(bd.round(self.length / 2))
+        delta_z = self.length // 2
 
-        arc1 = Arc(outer_radius=self.outer_r, ylength=self.ylength, x=self.x, y=self.y, z=self.z + delta_z,
+        arc1 = Arc(outer_radius=self.outer_r, ylength=self.ylength, x=self.x, y=self.y, z=self.z + self.length - delta_z,
                    width=self.width_r, refractive_index=self.refractive_index, name="%s_arc1" % self.name, angle_phi=0,
                    angle_psi=180, angle_unit=True, grid=self.grid, priority=self.priority)
         arc2 = Arc(outer_radius=self.outer_r, ylength=self.ylength, x=self.x, y=self.y, z=self.z - delta_z,
@@ -94,7 +96,7 @@ class Ring(Waveguide):
                 xlength=self.width_r,
                 ylength=self.ylength,
                 zlength=self.length,
-                x=self.x + self.outer_r - int(self.width_r / 2),
+                x=self.x + self.outer_r - self.width_r + 1 + self.width_r // 2,
                 y=self.y,
                 z=self.z,
                 width=self.width_r,
@@ -110,7 +112,7 @@ class Ring(Waveguide):
             xlength=self.width,
             ylength=self.ylength,
             zlength=self.length_s,
-            x=self.x - self.outer_r - self.gap - int(self.width / 2),
+            x=self.x - self.outer_r - self.gap - self.width + self.width // 2,
             y=self.y,
             z=self.z,
             width=self.width,
@@ -124,7 +126,7 @@ class Ring(Waveguide):
             xlength=self.width,
             ylength=self.ylength,
             zlength=self.length_s,
-            x=self.x + self.outer_r + self.gap + int(self.width / 2),
+            x=self.x + self.outer_r + self.gap + 1 + self.width // 2,
             y=self.y,
             z=self.z,
             width=self.width,

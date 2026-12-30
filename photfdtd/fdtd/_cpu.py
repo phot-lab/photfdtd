@@ -52,6 +52,10 @@ def _blocked(target, field, inverse, spacing, scale, electric):
             dv = negative[tuple(local) + (u,)]
             np.subtract(high[..., u], low[..., u], out=du)
             np.subtract(high[..., v], low[..., v], out=dv)
+            if isinstance(delta,np.ndarray):
+                dshape = [1,1,1]
+                dshape[axis] = -1
+                delta = delta[first+int(electric):stop+int(electric)].reshape(dshape)
             du /= delta
             dv /= delta
         positive -= negative
@@ -109,6 +113,9 @@ def update(grid, electric, scale):
     spacing = grid.grid_spacing_x, grid.grid_spacing_y, grid.grid_spacing_z
     if not all(isinstance(delta, (float, int)) and delta > 0 for delta in spacing):
         return False
+    if grid.nonuniform:
+        from .mesh import steps
+        spacing = tuple(_view(d) for d in steps(grid,electric))
 
     compiled = _compiled() if mode == "numba" else None
     if compiled is None or not compiled.update(grid, target, field, eps, inverse, spacing, scale, electric):

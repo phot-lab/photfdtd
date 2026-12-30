@@ -1,9 +1,28 @@
 import numpy as np
-import math
-from photfdtd import Grid, Fiber, Solve
+from scipy.constants import physical_constants
+
+from .overlap_calculator import _axes, _check_mesh
+
+_Z0 = physical_constants["characteristic impedance of vacuum"][0]
+from photfdtd import Grid, Solve
 
 class IntercoreCoupling:
-    def __init__(self, grid_spacing, Em_data, En_data, lam, neigs, refractive_index_data_m, background_index, m, n):
+    def __init__(self, grid_spacing, Em_data, En_data, lam, neigs, refractive_index_data_m, background_index, m, n,
+                 *, magnetic_units="auto", axis=None, section=0):
+        """First-order coupling in m^-1 on co-registered, uniformly sampled planes.
+
+        Wavelength is in metres. Raw fields default to SI. Solve records use
+        Z0*H. Override with magnetic_units="si" or "scaled" when importing.
+        The reference modes must have positive power and real background n.
+        """
+        if magnetic_units not in ("auto", "si", "scaled"):
+            raise ValueError("magnetic_units must be auto, si or scaled")
+        if not np.isfinite(lam) or lam <= 0:
+            raise ValueError("Wavelength must be positive")
+        self.axes = _axes(Em_data, En_data, axis)
+        _check_mesh(Em_data, En_data)
+        self.section = section
+        self.units = magnetic_units
         self.grid_spacing = grid_spacing
         self.Em_data = Em_data
         self.En_data = En_data
@@ -15,54 +34,48 @@ class IntercoreCoupling:
         self.n = n
 
     def calculate_intercore_coupling(self, Em_x, Hm_x, Em_y, Hm_y, Em_z, Hm_z, En_x, Hn_x, En_y, Hn_y, En_z, Hn_z):
-        I_1 = np.conjugate(Em_x) * En_x + np.conjugate(Em_y) * En_y + np.conjugate(Em_z) * En_z
-        I_2 = Em_x * np.conjugate(Hm_y) - Em_y * np.conjugate(Hm_x) + np.conjugate(Em_x) * Hm_y - np.conjugate(Em_y) * Hm_x
+        u, v, w = self.axes
+        e, h = (Em_x, Em_y, Em_z), (Hm_x, Hm_y, Hm_z)
+        f, g = (En_x, En_y, En_z), (Hn_x, Hn_y, Hn_z)
+        index = np.asarray(self.refractive_index_data_m)
+        if index.ndim == 4:
+            index = index.take(self.section, axis=w)
+        if index.ndim == 2:
+            index = index[..., None]
+        if index.ndim != 3 or index.shape[-1] not in (1, 3):
+            raise ValueError("Expected a transverse refractive-index map or XYZ volume with components")
+        shape = index.shape[:2]
+        if any(np.shape(a) not in (shape, ()) for a in (*e, *h, *f, *g)):
+            raise ValueError("Fields and refractive-index planes must have the same spatial shape")
 
-        Nm = self.refractive_index_data_m
-        background_n = np.ones_like(Nm) * self.background_index
-        I_5 = Nm**2 - background_n**2
+        def flux(a, b, record):
+            scaled = self.units == "scaled" or (self.units == "auto" and
+                                                record is not None and "effective_index" in record)
+            density = a[u] * np.conj(b[v]) - a[v] * np.conj(b[u])
+            power = np.broadcast_to(density.real, shape).sum() * (1 if scaled else _Z0)
+            if not np.isfinite(power) or power <= 0:
+                raise ValueError("Each input mode must carry positive forward power")
+            return power
 
-
-
-        I_5_sliced = I_5[:, :, 0, 0]#确保Shape of I_1: (250, 250)与Shape of I_5: (250, 250, 1, 3)形状匹配
-        I3 = np.sum(I_1 * I_5_sliced) * self.grid_spacing**2
-        I4 = np.sum(I_2) * self.grid_spacing**2
-
-        omega = 2 * math.pi * 3e8 / self.lam
-        vp = 8.854187817e-12
-
-        I1 = I3 * omega * vp
-        I2 = 2 * I4
-
-        coupling = I1 / I2
-        return coupling
+        # Cell areas cancel between the numerator and the geometric mean
+        # of the modal fluxes. The 1/2 converts delta(epsilon) to delta(beta).
+        fm, fn = flux(e, h, self.Em_data), flux(f, g, self.En_data)
+        overlap = sum(np.sum(np.conj(e[i]) * f[i] *
+                             (index[..., i % index.shape[-1]]**2 - self.background_index**2))
+                      for i in range(3))
+        if not np.isfinite(overlap):
+            raise ValueError("Non-finite overlap")
+        return (np.pi / self.lam) * overlap / (np.sqrt(fm) * np.sqrt(fn))
 
     def extract_and_calculate_overlap(self):
-        Em_x_modes = [self.Em_data["Ex"][i] for i in range(self.neigs)]
-        Em_y_modes = [self.Em_data["Ey"][i] for i in range(self.neigs)]
-        Em_z_modes = [self.Em_data["Ez"][i] for i in range(self.neigs)]
-        Hm_x_modes = [self.Em_data["Hx"][i] for i in range(self.neigs)]
-        Hm_y_modes = [self.Em_data["Hy"][i] for i in range(self.neigs)]
-        Hm_z_modes = [self.Em_data["Hz"][i] for i in range(self.neigs)]
-
-        En_x_modes = [self.En_data["Ex"][i] for i in range(self.neigs)]
-        En_y_modes = [self.En_data["Ey"][i] for i in range(self.neigs)]
-        En_z_modes = [self.En_data["Ez"][i] for i in range(self.neigs)]
-        Hn_x_modes = [self.En_data["Hx"][i] for i in range(self.neigs)]
-        Hn_y_modes = [self.En_data["Hy"][i] for i in range(self.neigs)]
-        Hn_z_modes = [self.En_data["Hz"][i] for i in range(self.neigs)]
-
-        for i in range(self.neigs):
-            for j in range(self.neigs):
-                coupling = self.calculate_intercore_coupling(
-                    Em_x_modes[i], Hm_x_modes[i],
-                    Em_y_modes[i], Hm_y_modes[i],
-                    Em_z_modes[i], Hm_z_modes[i],
-                    En_x_modes[j], Hn_x_modes[j],
-                    En_y_modes[j], Hn_y_modes[j],
-                    En_z_modes[j], Hn_z_modes[j]
-                )
-                print(f"纤芯{self.m}的模式 {i+1} 和 纤芯{self.n}的模式 {j+1} 之间的耦合系数 (k{self.m}{self.n}): {coupling}")
+        def mode(data, i):
+            return [data[k+a][i] for a in "xyz" for k in "EH"]
+        result = np.empty((min(self.neigs, len(self.Em_data["Ex"])),
+                           min(self.neigs, len(self.En_data["Ex"]))), dtype=complex)
+        for i, j in np.ndindex(result.shape):
+            result[i, j] = self.calculate_intercore_coupling(*mode(self.Em_data, i), *mode(self.En_data, j))
+            print(f"k{self.m}{self.n} [{i+1}, {j+1}] = {result[i, j]} m^-1")
+        return result
 
     @staticmethod
     def calculate_modes(foldername, fiber, background_index, neigs):
@@ -73,7 +86,7 @@ class IntercoreCoupling:
 
         grid.add_object(fiber)
 
-        refractive_index_distribution = grid.get_refractive_index_distribution()
+        refractive_index_distribution = grid._grid.inverse_permittivity ** -0.5
         solve = Solve(grid=grid, axis="z", filepath=grid.folder, index=0)
         solve.plot()
         grid.save_fig(axis="z", axis_number=0)
@@ -82,7 +95,7 @@ class IntercoreCoupling:
             lam=1550e-9, neff=1.4504, neigs=neigs, x_boundary_low="pml", y_boundary_low="pml",
             x_boundary_high="pml", y_boundary_high="pml", background_index=background_index
         )
-        Solve.draw_mode(filepath=solve.filepath, data=data, content="real_part",number=50)
+        Solve.draw_mode(filepath=solve.filepath, data=data, content="real_part",number=neigs)
 
         return data, refractive_index_distribution
 

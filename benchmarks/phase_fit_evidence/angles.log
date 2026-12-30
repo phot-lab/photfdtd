@@ -1,0 +1,7 @@
+{"angle_deg": 0.0, "carrier_nm": 1440.0, "phase_fit": false, "frequency_relative_error": -0.0034918811287625307}
+{"angle_deg": 0.0, "carrier_nm": 1440.0, "phase_fit": true, "frequency_relative_error": 4.440892098500626e-16}
+{"angle_deg": 36.86989764584402, "carrier_nm": 1440.0, "phase_fit": false, "frequency_relative_error": -0.001596751482443426}
+{"angle_deg": 36.86989764584402, "carrier_nm": 1440.0, "phase_fit": true, "frequency_relative_error": 0.0019017869715824975}
+{"angle_deg": 45.0, "carrier_nm": 1272.7922061357854, "phase_fit": false, "frequency_relative_error": -0.0018382399998574384}
+{"angle_deg": 45.0, "carrier_nm": 1272.7922061357854, "phase_fit": true, "frequency_relative_error": 0.0026437655457856035}
+exit=0, min_available_mib=1373, suspend_events=0

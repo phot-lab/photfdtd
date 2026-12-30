@@ -67,156 +67,65 @@ class Field:
         - 向量：一个包含数据点的一维向量，默认映射到场的 x 分量。
         - 单元格：一个包含 x、y 和 z 分量数据的单元格数组，格式为 {Ux, Uy, Uz}。如果某个分量数据缺失，可以使用空数组。例如 H = {[], Hy, []}。
     """
-    def __init__(self,X, E, H = []):
-        # print("Type of X:", type(X))  # 打印 X 的类型
-        # print("Shape of X:", bd.shape(X))
-        # print("Shape of E:", bd.shape(E))
-        # print("Shape of H:", bd.shape(H))
+    def __init__(self, X, E, H=None):
+        """Real coordinates and complex phasors. A 2-D field uses [y, x].
 
-        self.scalar = True# 默认电场是标量场
-        if len(X) < 1:# 检查坐标 X 的长度，必须提供坐标数据
-            raise ValueError("At least one coordinate vector must be provided.")
-
-        self._y = []# y 坐标初始化为空
-        self.dimens = 1## 默认是1维数据
-
-        if type(X) == tuple:# 如果 X 是元组，说明是一个包含 x 和 y 坐标的情况
-            self._x = X[0]# 设置 x 坐标
-
-            if len(X) > 1 :# 如果有多个坐标，说明是三维数据
-                self._y = X[1]
-                self.dimens = 3# 三维数据
-                if len(self._x) == 0:
-                    self.dimens = 2# 如果没有 x 坐标，设置为二维
-                if len(self._y) == 0:
-                    self.dimens = 1# 如果没有 y 坐标，设置为一维
-
-        elif len(list(np.shape(X))) > 1: # 如果 X 不是元组，则检查是否为二维数据，必须是一维向量
-            raise ValueError("Wrong coordinate format. Must be a 1-D vector.")
-        else:
-            self._x = X# 直接设置 x 坐标
-
-        if (len(self._x) == 0) and (len(self._y) == 0):# 如果没有提供 x 和 y 坐标，则抛出错误
-            raise Error("At least one coordinate vector must be provided.")
-
-        if False in np.isreal(self._x) or False in np.isreal(self._y):# 检查坐标向量是否是实数值
-            raise ValueError("Cordinate vectors must be real numbers.")
-        # 如果是1维数据，初始化 _y 为长度与 _x 相同的零向量,并命名为 _y0
-        if self.dimens == 1 and len(self._y) == 0:
-           self._y0 = np.zeros_like(self._x)
-
-        self.Xdata = np.array([self._x,self._y0])# 将 x 和 y 坐标数据组合成一个二维数组
-        # print("Shape of self.Xdata:",bd.shape(self.Xdata))
-
-        # 设置数据的形状
-        sz = [max([1,1][i],[len(self._y),len(self._x)][i]) for i in range(2)]
-
-        if len(E) < 1:# 检查电场数据 E 是否为空
-            raise ValueError("Electric field data is empty.")
-        # 初始化电场的各分量
-        self._Ex = []
-        self._Ey = []
-        self._Ez = []
-
-        if type(E) == tuple:# 如果电场数据是元组，则按分量进行处理
-            if len(E) > 0:
-                self.scalar = False# 如果是元组，则为矢量场
-                self._Ex = E[0] if self.dimens > 2 else np.conj(E[0])# 设置 x 分量
-            if len(E) > 1:
-                self._Ey = E[1] if self.dimens > 2 else np.conj(E[1])# 设置 y 分量
-            if len(E) > 2:
-                self._Ez = E[2] if self.dimens > 2 else np.conj(E[2])# 设置 z 分量
-        else:
-            self.scalar = True# 如果只有一个分量，则为标量场
-            self._Ex = E if self.dimens > 2 else np.conj(E)# 设置电场的 x 分量
-
-
-        # 将电场数据格式化
-        self.Edata = (DataFormat(self._Ex,sz),
-                    DataFormat(self._Ey,sz),
-                    DataFormat(self._Ez,sz))
-        # 将电场数据转换为数组格式
-        self._Ex = list_to_array(self.Edata[0])
-        self._Ey = list_to_array(self.Edata[1])
-        self._Ez = list_to_array(self.Edata[2])
-
-
-        # 处理磁场，跟电场一样的操作
-        self._Hx = []
-        self._Hy = []
-        self._Hz = []
-
-        if type(H) == tuple:
-            if len(H) > 0:
-                self.scalar = False
-                self._Hx = H[0]
-
-            if len(H) > 1:
-                    self._Hy = H[1]
-
-            if len(H) > 2:
-                self._Hz = H[2]
-        else:
-            self.scalar = True
-            self._Hx = H
-
-        self.Hdata = (DataFormat(self._Hx,sz),
-                    DataFormat(self._Hy,sz),
-                    DataFormat(self._Hz,sz))
-
-
-        self._Hx = list_to_array(self.Hdata[0])
-        self._Hy = list_to_array(self.Hdata[1])
-        self._Hz = list_to_array(self.Hdata[2])
-
-        self.salut = 5
+        For scalar E/H, the pair denotes Ex and Hy. Electric-only data
+        represent a scalar envelope with density |E|^2, in relative units.
+        """
+        xy = X if isinstance(X, tuple) else (X,)
+        if len(xy) not in (1, 2) or any(not np.isrealobj(a) for a in xy):
+            raise ValueError("Specify x or (x, y) with real coordinates")
+        self._x, self._y = (np.array(a, dtype=float, copy=True) for a in (xy[0], xy[1] if len(xy)>1 else []))
+        for a in (self._x, self._y):
+            if a.ndim != 1 or np.any(np.diff(a) <= 0) or not np.isfinite(a).all():
+                raise ValueError("Coordinates must be finite, increasing vectors")
+        self.dimens = int(self._x.size>0) + 2*int(self._y.size>0)
+        if not self.dimens:
+            raise ValueError("At least one coordinate vector must be supplied")
+        self.Xdata = [self._x, self._y]
+        shape = tuple(v.size for v in (self._y, self._x) if v.size)
+        self.scalar = not isinstance(E, tuple) and not isinstance(H, tuple)
+        def components(data, magnetic=False):
+            parts = data if isinstance(data, tuple) else (None, data) if magnetic else (data,)
+            if len(parts) > 3:
+                raise ValueError("Expected at most 3 components")
+            output = []
+            for part in parts+(None,)*(3-len(parts)):
+                if part is None or not np.size(part):
+                    output.append(np.zeros(shape, complex))
+                elif np.shape(part) == shape:
+                    output.append(np.array(part, complex, copy=True))
+                else:
+                    raise ValueError(f"Field shape must be {shape}")
+            return tuple(output)
+        self.Edata = components(E)
+        self.Hdata = components(H, True)
+        self._has_magnetic = any(a is not None and np.size(a) for a in
+                                 (H if isinstance(H, tuple) else (H,)))
+        self._Ex, self._Ey, self._Ez = self.Edata
+        self._Hx, self._Hy, self._Hz = self.Hdata
 
     def poynting(self):
-        """
-        Returns the Poynting vector component z (transverse power density)返回泊松分量 z（横向功率密度）
-        """
-
-        if self.hasMagnetic() :
-            return  self.Ex*np.conjugate(self.Hy) - self.Ey*np.conjugate(self.Hx)
-        else:
-
-            return self.Ex*np.conjugate(self.Ex)
+        if self.hasMagnetic():
+            return .5*np.real(self.Ex*self.Hy.conj() - self.Ey*self.Hx.conj())
+        return sum(abs(a)**2 for a in self.Edata)
 
     def power(self):
-        """
-        Return power carried by the field in W or W/μm返回电场携带的功率，单位是 W 或 W/μm
-        """
-        if self.dimens == 3:
-            return np.trapz(np.trapz(self._y, self.poynting()),self._x)
-        if self.dimens == 1:
-            # print(self.poynting(),self._x)
-            return np.trapz(self.poynting(),self._x)
-        else:
-            return np.trapz(self.poynting(),self._y)
+        result = self.poynting()
+        if self.hasX():
+            result = trapezoid(result, self._x, axis=-1)
+        if self.hasY():
+            result = trapezoid(result, self._y)
+        return result
 
-
-    def normalize(self,P = 1):
-        """
-        Normalize the field relatively to it's power.对电场进行归一化，使其相对于功率进行标准化。
-
-        P - Normalized Value 标准化值
-        """
-        P0 = self.power()
-        # 检查 P0 的有效性
-        if P0 is None or np.isnan(P0) or np.isinf(P0):
-           raise ValueError(f"Invalid P0 detected: {P0}")
-        if P0 == 0:
-           raise ValueError("P0 is zero, which will cause division by zero!")
-
-        for j in range(len(self.Edata)):
-            for i in range(len(self.Edata[j])):
-                epsilon = 1e-10#添加小偏移量避免零除
-                self.Edata[j][i] = self.Edata[j][i] * np.sqrt(P / (P0 + epsilon))
-
-                # self.Edata[j][i] = self.Edata[j][i]*bd.sqrt(P/P0)
-        for j in range(len(self.Hdata)):
-            for i in range(len(self.Hdata[j])):
-                self.Hdata[j][i] = self.Hdata[j][i]*np.sqrt(P/P0)
+    def normalize(self, P=1):
+        initial = self.power()
+        if initial <= 0 or P < 0 or not np.isfinite([initial, P]).all():
+            raise ValueError("Cannot normalize a nonpositive or nonfinite power")
+        scale = np.sqrt(P/initial)
+        for a in self.Edata + self.Hdata:
+            a *= scale
         return self
 
     def hasElectric(self):
@@ -229,7 +138,7 @@ class Field:
         """
         Look if any magnetic field is define. 返回是否定义了磁场数据。
         """
-        return bool(max(np.any(i) for i in self.Hdata))
+        return self._has_magnetic
 
 
     def getMagnitudeE(self):
@@ -287,17 +196,15 @@ class Field:
         return [max([1,1][i],[len(self._y),len(self._x)][i]) for i in range(2)]
 
     def offsetCoordinates(self,dx = 0,dy = 0):#将 self.Xdata 中的坐标点偏移 dx 和 dy
-        if len(self.Xdata[0]) != 0:
-            self.Xdata[0] = [i+dx for i in self.Xdata[0]]
-        if len(self.Xdata[0]) != 0:
-            self.Xdata[1] = [i+dy for i in self.Xdata[1]]
+        self._x += dx
+        self._y += dy
         return self
 
     def __str__(self):
         x = f"[{self.Xdata[0][0]},...,{self.Xdata[0][-1]}]" if self.hasX() else "None"
         y = f"[{self.Xdata[1][0]},...,{self.Xdata[1][-1]}]" if self.hasY() else "None"
         return tabulate([['X', x, "X values"], ['Y', y, "Y values"],
-                    ['E', self.E.shape, "Electrical field shape"],['H', self.H.shape, "Magnetic field shape"]], headers=['parameters', 'Value', 'definition'])
+                    ['E', np.shape(self.E), "Electrical field shape"],['H', np.shape(self.H), "Magnetic field shape"]], headers=['parameters', 'Value', 'definition'])
 
 
 
@@ -314,7 +221,7 @@ class Field:
 
     @property
     def E(self):
-        return self.Edata[0] if self.isScalar else self.Edata
+        return self.Ex if self.isScalar() else self.Edata
 
     @property
     def Ex(self):
@@ -330,7 +237,7 @@ class Field:
 
     @property
     def H(self):
-        return self.Hdata[0] if self.isScalar else self.Hdata
+        return self.Hy if self.isScalar() else self.Hdata
 
     @property
     def Hx(self):

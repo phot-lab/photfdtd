@@ -25,6 +25,52 @@ class MirrorDomain:
                 raise ValueError("PEC termination requires a non-singleton x, y or z axis")
             self.pec.add("xyz".index(name))
         self.shape = tuple(n // 2 + 1 if a in self.signs else n for a, n in enumerate(shape))
+        self.media_ready = False
+
+    def prepare_media(self, grid):
+        """Place scalar material samples on staggered edges before stepping.
+
+        Reflected scalar pixels pair i with N-1-i. A field displaced half a
+        cell pairs i with N-2-i and must see the same two adjacent pixels in
+        either order. Component-resolved inputs are already Yee coefficients.
+        The full PEC reference uses exactly the same projection as the reduced
+        domain. Only the retained half is needed, even at the mirror plane.
+        """
+        if getattr(self, "media_ready", True):
+            return
+        for electric in (True, False):
+            if electric:
+                if grid._material_ids is not None and len(grid._material_table) == 1:
+                    continue
+                inverse = grid.inverse_permittivity
+            else:
+                inverse = grid._inverse_permeability
+            if inverse.shape == (1,) or not self.pec:
+                continue
+            if any(bool((inverse[..., i] != inverse[..., 0]).any()) for i in (1, 2)):
+                continue
+            if float(inverse.max()) == float(inverse.min()):
+                continue
+            if grid._losses:
+                raise ValueError("Mirrored lossy media need explicit staggered material coefficients")
+            for axis in sorted(self.pec):
+                planes = inverse.swapaxes(0, axis)
+                if axis in self.signs and self.full_shape[axis] % 2 == 0:
+                    # The extra half-domain sample is a ghost of the last
+                    # retained scalar pixel, even for a truncated object.
+                    planes[-1] = planes[-2]
+                for component in range(3):
+                    if (component == axis) != electric:
+                        continue
+                    values = planes[..., component]
+                    # Low to high so a block never reads a modified successor.
+                    block = max(1, (1 << 18) // (values.shape[1] * values.shape[2]))
+                    for start in range(0, len(values) - 1, block):
+                        stop = min(start + block, len(values) - 1)
+                        old = values[start:stop]
+                        following = values[start + 1:stop + 1]
+                        old[...] = 2.0 / (1.0 / old + 1.0 / following)
+        self.media_ready = True
 
     def _reflection(self, axis, component, electric):
         # E-normal and H-tangential live half a cell above the integer node.

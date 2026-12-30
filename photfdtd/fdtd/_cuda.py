@@ -7,8 +7,11 @@ PHOTFDTD_CUDA=0 selects the reference tensor implementation.
 
 import ctypes as ct
 from functools import lru_cache
+import hashlib
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
 import warnings
 from weakref import WeakKeyDictionary
 
@@ -16,6 +19,26 @@ from weakref import WeakKeyDictionary
 _SOURCE = r"""
 __device__ __forceinline__ int at(int cell, int component, int cells) {
     return SOA ? component * cells + cell : 3 * cell + component;
+}
+
+// Each destination is unique. Its four opposite-component edge curls
+// require no atomics or intermediate D buffer. Supports both field layouts.
+extern "C" __global__ void couple_xy(
+    Real *E, const Real *H, int cells, int rows, Real scale,
+    const long long *center, const long long *low, const long long *partner,
+    const long long *component, const Real *weight)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    Real sum = 0;
+    #pragma unroll
+    for (int k=0; k<4; ++k) {
+        int p = 4*i+k;
+        int j = partner[p];
+        Real diff = H[at(center[j],2,cells)] - H[at(low[j],2,cells)];
+        sum += weight[p] * diff;
+    }
+    E[at(center[i],component[i],cells)] += scale * sum;
 }
 
 // Axis codes: 0 unrestricted, 3 PEC only, +/-1 odd or +/-2 even full
@@ -130,39 +153,69 @@ struct Face {
     int start, width;
 };
 struct Walls { Face side[6]; };
+// Zero strides select an invariant material axis. For a full map plane=0
+// and the field's existing linear cell index can be used directly.
+struct IdLayout {
+    int sx, sy, sz, plane, row, edges;
+    const Real *metrics;
+    int byte_ids;
+    unsigned div_y, div_z;
+};
+
+// floor(2^32 / d) gives the quotient or one less via a high multiply.
+// A single remainder check is exact for every supported linear cell index.
+__device__ __forceinline__ unsigned quotient(unsigned n, unsigned d, unsigned reciprocal) {
+    if (d == 1) return n;
+    unsigned q = __umulhi(n, reciprocal);
+    return q + (n - q * d >= d);
+}
+
+__device__ __forceinline__ int material_id(const void *ids, int index, IdLayout layout) {
+    return layout.byte_ids ? ((const unsigned char *)ids)[index]
+                           : ((const unsigned short *)ids)[index];
+}
 
 __device__ __forceinline__ void correct(
     Face face, int coordinate, int cell, int group, int extent, int stride,
     int electric, Real du, Real dv, Real reciprocal, Real scale,
-    const Real *eps, int u, int v, Real &tu, Real &tv)
+    const Real *eps, bool scalar, int u, int v, Real &tu, Real &tv)
 {
     int layer = coordinate - face.start;
     if ((unsigned)layer >= (unsigned)face.width) return;
     int p = cell - (group * (extent - face.width) + face.start) * stride;
     Real pu = face.phi[2*p] * face.b[layer];
     Real pv = face.phi[2*p+1] * face.b[layer];
-    if (electric ? layer > 0 : layer + 1 < face.width) {
+    if (electric ? coordinate > 0 : layer + 1 < face.width) {
         pu -= (electric ? dv : -dv) * face.c[layer] * reciprocal;
         pv += (electric ? du : -du) * face.c[layer] * reciprocal;
     }
     face.phi[2*p] = pu;
     face.phi[2*p+1] = pv;
-    tu += scale * eps[u] * pu;
-    tv += scale * eps[v] * pv;
+    tu += scale * eps[scalar ? 0 : u] * pu;
+    tv += scale * eps[scalar ? 0 : v] * pv;
 }
 
 // Each thread owns all three components of one target cell. For E the
 // stencil is backward. For H, center minus the forward neighbor also
 // incorporates the minus sign from Faraday's law.
 __device__ __forceinline__ void yee_step(
-    Real *target, const Real *field, const Real *inverse, const unsigned short *ids,
+    Real *target, const Real *field, const Real *inverse, const void *ids,
     int nx, int ny, int nz, int electric, int uniform,
-    Real rx, Real ry, Real rz, Real scale, const Real *inv_eps, const Walls *walls)
+    Real rx, Real ry, Real rz, Real scale, const Walls *walls,
+    IdLayout layout, int begin, int end)
 {
-    int cell = blockIdx.x * blockDim.x + threadIdx.x;
-    if (cell >= nx * ny * nz) return;
-    int x = cell / (ny * nz), y = (cell / nz) % ny, z = cell % nz;
     int cells = nx * ny * nz;
+    int cell = begin + blockIdx.x * blockDim.x + threadIdx.x;
+    if (cell >= end) return;
+    int row = quotient(cell, nz, layout.div_z);
+    int x = quotient(row, ny, layout.div_y);
+    int y = row - x * ny, z = cell - row * nz;
+    if (layout.metrics) {
+        const Real *m = layout.metrics + (electric ? nx+ny+nz : 0);
+        rx = m[x];
+        ry = m[nx+y];
+        rz = m[nx+ny+z];
+    }
     int step = electric ? -1 : 1;
     int ix = (electric ? x > 0 : x + 1 < nx) ? cell + step * ny * nz : cell;
     int iy = (electric ? y > 0 : y + 1 < ny) ? cell + step * nz : cell;
@@ -172,27 +225,35 @@ __device__ __forceinline__ void yee_step(
     Real dxy = fy - field[at(ix,1,cells)], dxz = fz - field[at(ix,2,cells)];
     Real dyz = fz - field[at(iy,2,cells)], dyx = fx - field[at(iy,0,cells)];
     Real dzx = fx - field[at(iz,0,cells)], dzy = fy - field[at(iz,1,cells)];
-    int i = 3 * (ids && electric ? ids[cell] : cell);
+    int edges = electric ? layout.edges : layout.edges >> 3;
+    if (edges & 7) {
+        if ((edges & 1) && ix == cell) { dxy = fy; dxz = fz; }
+        if ((edges & 2) && iy == cell) { dyz = fz; dyx = fx; }
+        if ((edges & 4) && iz == cell) { dzx = fx; dzy = fy; }
+    }
+    int index = layout.plane ? x*layout.sx + y*layout.sy + z*layout.sz : cell;
+    int i = 3 * (ids ? material_id(ids, index, layout) : cell);
     Real tx = target[a] + scale * inverse[uniform ? 0 : i] * (dyz * ry - dzy * rz);
     Real ty = target[b] + scale * inverse[uniform ? 0 : i+1] * (dzx * rz - dxz * rx);
     Real tz = target[c] + scale * inverse[uniform ? 0 : i+2] * (dxy * rx - dyx * ry);
     if (walls) {
-        const Real *eps = inv_eps + 3 * (ids ? ids[cell] : cell);
+        bool scalar = uniform;
+        const Real *eps = inverse + (uniform ? 0 : i);
         Real s = electric ? scale : -scale;
         // Preserve the original order at corners. All corrections use the
         // same unscaled differences already fetched for the bulk curl.
         #pragma unroll
         for (int side = 0; side < 2; ++side)
             correct(walls->side[side], x, cell, 0, nx, ny*nz, electric,
-                    dxy, dxz, rx, s, eps, 1, 2, ty, tz);
+                    dxy, dxz, rx, s, eps, scalar, 1, 2, ty, tz);
         #pragma unroll
         for (int side = 2; side < 4; ++side)
             correct(walls->side[side], y, cell, x, ny, nz, electric,
-                    dyz, dyx, ry, s, eps, 2, 0, tz, tx);
+                    dyz, dyx, ry, s, eps, scalar, 2, 0, tz, tx);
         #pragma unroll
         for (int side = 4; side < 6; ++side)
             correct(walls->side[side], z, cell, x*ny+y, nz, 1, electric,
-                    dzx, dzy, rz, s, eps, 0, 1, tx, ty);
+                    dzx, dzy, rz, s, eps, scalar, 0, 1, tx, ty);
     }
     target[a] = tx;
     target[b] = ty;
@@ -200,29 +261,31 @@ __device__ __forceinline__ void yee_step(
 }
 
 extern "C" __global__ void yee(
-    Real *target, const Real *field, const Real *inverse, const unsigned short *ids,
-    int nx, int ny, int nz, int electric, int uniform, Real rx, Real ry, Real rz, Real scale)
+    Real *target, const Real *field, const Real *inverse, const void *ids,
+    int nx, int ny, int nz, int electric, int uniform, Real rx, Real ry, Real rz, Real scale,
+    IdLayout layout)
 {
     yee_step(target, field, inverse, ids, nx, ny, nz, electric, uniform,
-             rx, ry, rz, scale, 0, 0);
+             rx, ry, rz, scale, 0, layout, 0, nx*ny*nz);
 }
 
 extern "C" __global__ void yee_pml(
-    Real *target, const Real *field, const Real *inverse, const unsigned short *ids,
+    Real *target, const Real *field, const Real *inverse, const void *ids,
     int nx, int ny, int nz, int electric, int uniform, Real rx, Real ry, Real rz, Real scale,
-    const Real *inv_eps, Walls walls)
+    IdLayout layout, Walls walls, int begin, int end)
 {
     yee_step(target, field, inverse, ids, nx, ny, nz, electric, uniform,
-             rx, ry, rz, scale, inv_eps, &walls);
+             rx, ry, rz, scale, &walls, layout, begin, end);
 }
 
 // PML history reads only the other field. Updating it after the bulk kernel
 // permits fusing the recurrence and correction. Launch faces in registration
 // order so edges and corners receive every correction deterministically.
 extern "C" __global__ void pml(
-    Real *target, const Real *field, const Real *inv_eps, const unsigned short *ids, Real *phi,
+    Real *target, const Real *field, const Real *inv_eps, const void *ids, Real *phi,
     const Real *b, const Real *c, int count, int cells, int axis, int stride,
-    int extent, int thickness, int high, int electric, Real reciprocal, Real scale)
+    int extent, int thickness, int high, int electric, Real reciprocal, Real scale,
+    IdLayout layout, int scalar)
 {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= count) return;
@@ -232,7 +295,7 @@ extern "C" __global__ void pml(
     int i = p + (group * (extent - thickness) + offset) * stride;
     int u = (axis + 1) % 3, v = (axis + 2) % 3;
     Real pu = phi[2*p] * b[layer], pv = phi[2*p+1] * b[layer];
-    if (electric ? layer > 0 : layer + 1 < thickness) {
+    if (electric ? layer + offset > 0 : layer + 1 < thickness) {
         int lo = electric ? i - stride : i;
         int hi = lo + stride;
         pu -= (field[at(hi,v,cells)] - field[at(lo,v,cells)]) * c[layer] * reciprocal;
@@ -240,10 +303,13 @@ extern "C" __global__ void pml(
     }
     phi[2*p] = pu;
     phi[2*p+1] = pv;
-    // The reference PML uses inverse permittivity for both corrections.
-    int material = ids ? ids[i] : i;
-    target[at(i,u,cells)] += scale * inv_eps[3*material+u] * pu;
-    target[at(i,v,cells)] += scale * inv_eps[3*material+v] * pv;
+    int index = i;
+    if (layout.plane)
+        index = (i/layout.plane)*layout.sx + ((i%layout.plane)/layout.row)*layout.sy
+                + (i%layout.row)*layout.sz;
+    int material = ids ? material_id(ids, index, layout) : i;
+    target[at(i,u,cells)] += scale * inv_eps[scalar ? 0 : 3*material+u] * pu;
+    target[at(i,v,cells)] += scale * inv_eps[scalar ? 0 : 3*material+v] * pv;
 }
 """
 
@@ -276,6 +342,53 @@ def _compile(nvrtc, architecture, precision, soa):
         nvrtc.nvrtcDestroyProgram(ct.byref(program))
 
 
+def _ptx_cache_path(library, architecture, precision, soa):
+    """Identify the exact source, compiler binary, target and compile options."""
+    try:
+        compiler = Path(library).resolve(strict=True)
+        info = compiler.stat()
+        root = os.environ.get("LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME")
+        cache = Path(root) if root else Path.home() / ".cache"
+    except (OSError, RuntimeError):
+        return None
+    key = (str(compiler), info.st_size, info.st_mtime_ns, architecture, precision, soa,
+           "--fmad=false", _SOURCE)
+    digest = hashlib.sha256(repr(key).encode()).hexdigest()
+    return cache / "photfdtd" / "nvrtc" / (digest + ".ptx")
+
+
+def _load_module(driver, library, architecture, precision, soa):
+    module = ct.c_void_p()
+    cache = _ptx_cache_path(library, architecture, precision, soa)
+    if cache is not None:
+        try:
+            image = cache.read_bytes()
+            if image and driver.cuModuleLoadData(ct.byref(module), image) == 0:
+                return module
+        except OSError:
+            pass
+
+    image = _compile(ct.CDLL(str(library)), architecture, precision, soa)
+    _check(driver.cuModuleLoadData(ct.byref(module), image), "cuModuleLoadData")
+    if cache is not None:
+        tmp = None
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=cache.parent, delete=False) as out:
+                tmp = Path(out.name)
+                out.write(image.raw)
+            os.replace(tmp, cache)
+        except OSError:
+            pass
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return module
+
+
 @lru_cache(maxsize=None)
 def _kernels(device, precision, soa):
     import torch
@@ -289,13 +402,10 @@ def _kernels(device, precision, soa):
             driver = ct.CDLL("libcuda.so.1")
             directory = root.parent / "nvidia" / "cuda_nvrtc" / "lib"
             library = next(directory.glob("libnvrtc.so*"), "libnvrtc.so")
-        nvrtc = ct.CDLL(str(library))
         major, minor = torch.cuda.get_device_capability(device)
-        ptx = _compile(nvrtc, 10 * major + minor, precision, soa)
-        module = ct.c_void_p()
-        _check(driver.cuModuleLoadData(ct.byref(module), ptx), "cuModuleLoadData")
+        module = _load_module(driver, library, 10 * major + minor, precision, soa)
         functions = {}
-        for name in ("yee", "pml", "mirror", "probe", "yee_pml"):
+        for name in ("yee", "pml", "mirror", "probe", "yee_pml", "couple_xy"):
             function = ct.c_void_p()
             _check(driver.cuModuleGetFunction(ct.byref(function), module, name.encode()),
                    "cuModuleGetFunction")
@@ -373,13 +483,24 @@ def probe(domain, field, electric, coordinates, shape):
     return result
 
 
-# Keep CUDA handles outside checkpoints. At most two graphs per live grid.
+# Keep CUDA handles outside checkpoints. At most two half-steps and one
+# slab graph per live grid, even if the caller switches execution modes.
 _graphs = WeakKeyDictionary()
+_capture_lock = Lock()
 
 
 class _Face(ct.Structure):
     _fields_ = [("phi", ct.c_void_p), ("b", ct.c_void_p), ("c", ct.c_void_p),
                 ("start", ct.c_int), ("width", ct.c_int)]
+
+
+class _IdLayout(ct.Structure):
+    _fields_ = [
+        ("sx", ct.c_int), ("sy", ct.c_int), ("sz", ct.c_int),
+        ("plane", ct.c_int), ("row", ct.c_int), ("edges", ct.c_int),
+        ("metrics", ct.c_void_p), ("byte_ids", ct.c_int),
+        ("div_y", ct.c_uint), ("div_z", ct.c_uint),
+    ]
 
 
 def _replay(grid, electric, signature, dispatch):
@@ -391,12 +512,18 @@ def _replay(grid, electric, signature, dispatch):
         try:
             stream = torch.cuda.Stream()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.stream(stream):
+            # Grid -> source/wall -> Grid cycles may be collected mid-launch.
+            # A WeakKeyDictionary eviction would then destroy a prior CUDA
+            # graph inside capture, invalidating this stream. Pin the live
+            # owners until capture ends, without disabling process-wide GC.
+            with _capture_lock, torch.cuda.stream(stream):
+                owners = tuple(_graphs)
                 graph.capture_begin(capture_error_mode="thread_local")
                 try:
                     dispatch(stream.cuda_stream)
                 finally:
                     graph.capture_end()
+                del owners
         except (AttributeError, RuntimeError, TypeError) as error:
             warnings.warn(f"CUDA graph capture unavailable, using direct launches: {error}", RuntimeWarning)
             graph = None
@@ -407,7 +534,84 @@ def _replay(grid, electric, signature, dispatch):
     return True
 
 
-def update(grid, electric, scale):
+@lru_cache(maxsize=None)
+def _l2_bytes(device):
+    """Query the CUDA driver, including for PyTorch releases without L2 info."""
+    try:
+        driver = ct.WinDLL("nvcuda.dll") if os.name == "nt" else ct.CDLL("libcuda.so.1")
+        handle, size = ct.c_int(), ct.c_int()
+        if (driver.cuDeviceGet(ct.byref(handle), device.index) == 0
+                and driver.cuDeviceGetAttribute(ct.byref(size), 38, handle) == 0):  # L2_CACHE_SIZE
+            return size.value
+    except (OSError, AttributeError):
+        pass
+    return 0
+
+
+def _large(shape):
+    nx, ny, nz = shape
+    return min(shape) >= 64 and nx * ny * nz >= 8_000_000
+
+
+def slab_step(grid, scale):
+    """Run a complete leapfrog step with a one-plane lead for E."""
+    override = os.environ.get("PHOTFDTD_CUDA_SLAB")
+    nx, ny, nz = grid.shape
+    if override is None:
+        if (not _large(grid.shape) or grid.E.element_size() != 4
+                or os.environ.get("PHOTFDTD_CUDA_PML") is not None
+                or os.environ.get("PHOTFDTD_CUDA_GRAPH") == "0"):
+            return False
+        # Target a third of L2 for each E/H slab, leaving space for the
+        # forward plane, material coefficients and intersecting PML history.
+        budget = _l2_bytes(grid.E.device)
+        cost = 3 * 6 * ny * nz * grid.E.element_size()
+        if budget < 2 * cost:
+            return False
+        width = min(8, (budget + cost - 1) // cost)
+    else:
+        try:
+            width = int(override)
+        except ValueError:
+            return False
+    if width < 1 or nx > 1024 * width or hasattr(grid, "_symmetry") or grid._losses:
+        return False
+    from .detectors import BlockDetector, LineDetector
+    from .grid import Grid
+    from .sources import LineSource, PointSource
+
+    if (type(grid) is not Grid or "update_E" in vars(grid) or "update_H" in vars(grid)
+            or any(type(det) not in (LineDetector, BlockDetector)
+                   or "detect_E" in vars(det) or "detect_H" in vars(det)
+                   for det in grid.detectors)):
+        return False
+    source_x = []
+    for src in grid.sources:
+        if "update_E" in vars(src) or "update_H" in vars(src):
+            return False
+        if type(src) is PointSource:
+            source_x.append(src.x % nx)
+        elif type(src) is LineSource:
+            source_x.extend(x % nx for x in src.x)
+        else:
+            return False
+    left, right = (min(source_x), max(source_x) + 1) if source_x else (0, 0)
+    if override is None and right - left > nx // 4:
+        return False
+    if not update(grid, None, scale, slab_plan=(left, right, width)):
+        return False
+    # These built-in probes read only their named field. H never writes E,
+    # so sampling the updated E here is identical to sampling before H.
+    for det in grid.detectors:
+        det.detect_E()
+    for src in grid.sources:
+        src.update_H()
+    for det in grid.detectors:
+        det.detect_H()
+    return True
+
+
+def update(grid, electric, scale, slab_plan=None):
     """Return False only before dispatch, so retries never double-update fields."""
     if not getattr(grid.E, "is_cuda", False) or os.environ.get("PHOTFDTD_CUDA") == "0":
         return False
@@ -434,9 +638,23 @@ def update(grid, electric, scale):
     target_storage = target.movedim(-1, 0) if soa else target
     field_storage = field.movedim(-1, 0) if soa else field
     ids = grid._material_ids
-    if ids is not None and (ids.device != device or ids.dtype != torch.int16
-                            or ids.shape != grid.shape or not ids.is_contiguous()):
-        return False
+    layout = _IdLayout()
+    if ids is not None:
+        if (ids.device != device or ids.dtype not in (torch.uint8, torch.int16)
+                or ids.ndim != 3 or not ids.is_contiguous()):
+            return False
+        if ids.shape != grid.shape:
+            if any(a not in (1, b) for a, b in zip(ids.shape, grid.shape)):
+                return False
+            layout = _IdLayout(*ids.expand(grid.shape).stride(), ny*nz, nz)
+        layout.byte_ids = ids.dtype == torch.uint8
+    layout.div_y = (1 << 32) // ny if ny > 1 else 0
+    layout.div_z = (1 << 32) // nz if nz > 1 else 0
+    layout.edges = grid._edge_mask()
+    if grid.nonuniform:
+        if not compatible(grid._inv_widths,2*(nx+ny+nz)):
+            return False
+        layout.metrics = grid._inv_widths.data_ptr()
     eps = grid._material_table if ids is not None else grid.inverse_permittivity
     entries = len(eps) if ids is not None else cells
     inverse = eps if electric else grid._inverse_permeability
@@ -453,7 +671,26 @@ def update(grid, electric, scale):
         return False
 
     faces = []
-    fused = bool(grid.boundaries) and os.environ.get("PHOTFDTD_CUDA_PML") == "fused"
+    mode = os.environ.get("PHOTFDTD_CUDA_PML")
+    whole = slab_plan is not None
+    coupling = getattr(grid, "_coupling", None) if electric else None
+    coupling_key = ()
+    if coupling is not None:
+        if whole or nz != 1:
+            return False
+        if os.environ.get("PHOTFDTD_CUDA_COUPLING") != "0":
+            rows = coupling.center.numel()
+            indices = (coupling.center, coupling.low, coupling.partner, coupling.where[-1])
+            if (not compatible(coupling.weights,4*rows) or any(
+                    t.device != device or t.dtype != torch.int64 or not t.is_contiguous()
+                    or t.numel() != n for t,n in zip(indices,(rows,rows,4*rows,rows)))):
+                return False
+            coupling_key = (rows, *(t.data_ptr() for t in (*indices,coupling.weights)))
+    if whole:
+        left, right, width = slab_plan
+        e_faces = []
+    fused = whole or (bool(grid.boundaries) and
+                      (mode == "fused" or (mode is None and _large(grid.shape))))
     slots = []
     for face in grid.boundaries:
         if isinstance(face, PeriodicBoundary):
@@ -480,6 +717,14 @@ def update(grid, electric, scale):
                 and compatible(b, thickness) and compatible(c, thickness)):
             return False
         faces.append((phi, b, c, count, axis, stride, extent, thickness, face.high))
+        if whole:
+            if not (compatible(face._phi_E, 2 * count) and compatible(face._bE, thickness)
+                    and compatible(face._cE, thickness)):
+                return False
+            e_faces.append((face._phi_E, face._bE, face._cE, count, axis, stride, extent,
+                            thickness, face.high))
+    if whole and not fused:
+        return False
 
     single = dtype == torch.float32
     kernels = _kernels(device, "float" if single else "double", soa)
@@ -491,20 +736,56 @@ def update(grid, electric, scale):
     stream = torch.cuda.current_stream(device).cuda_stream
     target_ptr, field_ptr = ct.c_void_p(target.data_ptr()), ct.c_void_p(field.data_ptr())
     ids_ptr = ct.c_void_p(ids.data_ptr() if ids is not None else None)
+    # The ID table only encodes electric coefficients, never permeability.
+    curl_ids = ids_ptr if electric else ct.c_void_p()
     reciprocal = [real(1.0 / real(value).value) for value in spacings]
 
-    def dispatch(active_stream):
-        args = (target_ptr, field_ptr, ct.c_void_p(inverse.data_ptr()), ids_ptr,
+    def make_walls(patches):
+        walls = (_Face * 6)()
+        for slot, face in zip(slots, patches):
+            phi, b, c, _, _, _, extent, thickness, high = face
+            walls[slot] = _Face(phi.data_ptr(), b.data_ptr(), c.data_ptr(),
+                                extent - thickness if high else 0, thickness)
+        return walls
+
+    if whole:
+        # Finish E at every source plane and inject before H can read it.
+        # E elsewhere uses H only and is independent of the injected values.
+        common = (ct.c_int(nx), ct.c_int(ny), ct.c_int(nz))
+        tail = (*reciprocal, real(scale), layout)
+        e_args = (field_ptr, target_ptr, ct.c_void_p(eps.data_ptr()), ids_ptr, *common,
+                  ct.c_int(1), ct.c_int(0), *tail, make_walls(e_faces))
+        h_args = (target_ptr, field_ptr, ct.c_void_p(inverse.data_ptr()), ct.c_void_p(), *common,
+                  ct.c_int(0), ct.c_int(uniform), *tail, make_walls(faces))
+
+        def slab(active_stream, args, lo, hi):
+            if lo < hi:
+                _launch(launch, functions["yee_pml"], active_stream, (hi-lo)*ny*nz,
+                        *args, ct.c_int(lo*ny*nz), ct.c_int(hi*ny*nz))
+
+        slab(stream, e_args, left, right)
+        for src in grid.sources:
+            src.update_E()
+
+    def step_fields(active_stream):
+        if whole:
+            # One extra E plane is needed by H's forward stencil. Once it
+            # has consumed H[stop-1], the entire H slab can be overwritten.
+            done = 0
+            for start in range(0, nx, width):
+                stop = min(start + width, nx)
+                end = min(stop + 1, nx)
+                slab(active_stream, e_args, done, min(left, end))
+                slab(active_stream, e_args, max(done, right), end)
+                slab(active_stream, h_args, start, stop)
+                done = end
+            return
+        args = (target_ptr, field_ptr, ct.c_void_p(inverse.data_ptr()), curl_ids,
                 ct.c_int(nx), ct.c_int(ny), ct.c_int(nz), ct.c_int(electric), ct.c_int(uniform),
-                *reciprocal, real(scale))
+                *reciprocal, real(scale), layout)
         if fused:
-            walls = (_Face * 6)()
-            for slot, face in zip(slots, faces):
-                phi, b, c, _, _, _, extent, thickness, high = face
-                walls[slot] = _Face(phi.data_ptr(), b.data_ptr(), c.data_ptr(),
-                                    extent - thickness if high else 0, thickness)
             _launch(launch, functions["yee_pml"], active_stream, cells, *args,
-                    ct.c_void_p(eps.data_ptr()), walls)
+                    make_walls(faces), ct.c_int(0), ct.c_int(cells))
             return
         _launch(launch, yee, active_stream, cells, *args)
         for face in faces:
@@ -515,24 +796,39 @@ def update(grid, electric, scale):
                     face.update_H()
                 continue
             phi, b, c, count, axis, stride, extent, thickness, high = face
-            _launch(launch, pml, active_stream, count, target_ptr, field_ptr, ct.c_void_p(eps.data_ptr()), ids_ptr,
+            metric = reciprocal[axis]
+            if grid.nonuniform:
+                edge = float(grid.cell_widths[axis][-1 if high else 0])
+                metric = real(1.0/real(edge).value)
+            _launch(launch, pml, active_stream, count, target_ptr, field_ptr,
+                    ct.c_void_p(inverse.data_ptr()), curl_ids,
                     ct.c_void_p(phi.data_ptr()), ct.c_void_p(b.data_ptr()), ct.c_void_p(c.data_ptr()),
                     ct.c_int(count), ct.c_int(cells), ct.c_int(axis), ct.c_int(stride), ct.c_int(extent),
-                    ct.c_int(thickness), ct.c_int(high), ct.c_int(electric), reciprocal[axis],
-                    real(scale if electric else -scale))
+                    ct.c_int(thickness), ct.c_int(high), ct.c_int(electric), metric,
+                    real(scale if electric else -scale), layout, ct.c_int(uniform))
 
-    if (faces and os.environ.get("PHOTFDTD_CUDA_GRAPH") != "0"
+    def dispatch(active_stream):
+        step_fields(active_stream)
+        if coupling_key:
+            rows, *pointers = coupling_key
+            _launch(launch,functions["couple_xy"],active_stream,rows,target_ptr,field_ptr,
+                    ct.c_int(cells),ct.c_int(rows),real(scale),*(ct.c_void_p(p) for p in pointers))
+
+    replayed = False
+    if ((faces or whole or coupling_key) and os.environ.get("PHOTFDTD_CUDA_GRAPH") != "0"
             and all(isinstance(face, tuple) for face in faces)
             and hasattr(torch.cuda, "is_current_stream_capturing")
             and not torch.cuda.is_current_stream_capturing()):
         # Revalidate every captured pointer and scalar. In-place field changes,
         # sources and detectors remain visible between successive half-steps.
         face_key = tuple((phi.data_ptr(), b.data_ptr(), c.data_ptr(), *params)
-                         for phi, b, c, *params in faces)
+                         for phi, b, c, *params in (faces + e_faces if whole else faces))
         signature = (device, dtype, soa, grid.shape, spacings, scale, uniform, stream,
                      target_ptr.value, field_ptr.value, eps.data_ptr(), inverse.data_ptr(), ids_ptr.value,
-                     face_key, fused)
-        if _replay(grid, electric, signature, dispatch):
-            return True
-    dispatch(stream)
+                     face_key, bytes(layout), slab_plan, coupling_key, fused)
+        replayed = _replay(grid, electric, signature, dispatch)
+    if not replayed:
+        dispatch(stream)
+    if coupling is not None and not coupling_key:
+        coupling.update(grid, scale)
     return True

@@ -1,4 +1,5 @@
-import photfdtd.fdtd.backend as bd
+import math
+from numbers import Integral
 from .fiber import Circle
 
 
@@ -37,8 +38,16 @@ class Hexagonal_PC(Circle):
         if number:
             H_number = n_side - number
         self.n_side = n_side
-        self.H_number = H_number
-        self.a, self.zlength, self.radius, x, y, z = grid._handle_unit([a, zlength, radius, x, y, z], grid_spacing=grid._grid.grid_spacing)
+        self.H_number = 0 if H_number is None else H_number
+        if not 0 <= self.H_number < self.n_side:
+            raise ValueError("Invalid cavity size")
+        g = grid._grid
+        x = grid._handle_unit([x], g.grid_spacing_x)[0]
+        y = grid._handle_unit([y], g.grid_spacing_y)[0]
+        self.zlength, z = grid._handle_unit([zlength, z], g.grid_spacing_z)
+        self.a = float(a) if isinstance(a, Integral) else a/g.grid_spacing_x
+        self._row_pitch = float(a) if isinstance(a, Integral) else a/g.grid_spacing_y
+        self.radius = radius
         if x == None:
             # 如果没设置x，自动选仿真区域中心If x not set, choose the center of grid
             x = int(grid._grid_xlength / 2)
@@ -55,59 +64,22 @@ class Hexagonal_PC(Circle):
         self.priority = priority
 
         self._set_objects()
-        super()._compute_priority()
 
     def _set_objects(self):
-        """"""
-        n_y = self.n_side
-        n_x = 2 * n_y
         self._internal_objects = []
-        # 计数器，用于给光子晶体们命名
-        flag = 0
-        # draw center row
-        # for j in range(-n_y, n_y, 1):
-        #     if j >= self.H_number | j < -self.H_number:
-        #         circle = Fiber(radius=self.radius, length=self.zlength,x=self.x + j * self.a,y=self.y,z=self.z,
-        #                        refractive_index=self.refractive_index, name="%s_circle%d" % (self.name, flag),
-        #                        axis="z", background_index=self.background_index)
-        #         flag+=1
-        #         self._internal_objects.append(circle)
-        #         # addcircle;
-        #         # set("x", (j) * a );
-        #         # set("y", 0);
-
-        # draw upper and lower rows
-        for i in range(n_y):
-            n_x -= 1
-            # +1/2 确保形状正确且整个结构中心不偏移
-            for j in bd.arange(-n_x / 2 + 1 / 2, n_x / 2 + 1 / 2, 1):
-                if i < self.H_number:
-                    if j >= (self.H_number - i / 2) or j <= -(self.H_number - i / 2):
-                        circle = Circle(radius=self.radius, length=self.zlength, x=int(bd.round(self.x + j * self.a)),
-                                        y=int(bd.round(self.y + i * self.a * bd.sqrt(3) / 2)), z=self.z,
-                                        refractive_index=self.refractive_index, name="%s_circle_%d" % (self.name, flag),
-                                        axis="z", grid=self.grid, priority=self.priority)
-                        flag+=1
-                        self._internal_objects.append(circle)
-                        circle = Circle(radius=self.radius, length=self.zlength, x=int(bd.round(self.x + j * self.a)),
-                                        y=int(bd.round(self.y - i * self.a * bd.sqrt(3) / 2)), z=self.z,
-                                        refractive_index=self.refractive_index, name="%s_circle_%d" % (self.name, flag),
-                                        axis="z", grid=self.grid, priority=self.priority)
-                        flag += 1
-                        self._internal_objects.append(circle)
-                else:
-                    circle = Circle(radius=self.radius, length=self.zlength, x=int(bd.round(self.x + j * self.a)),
-                                    y=int(bd.round(self.y + i * self.a * bd.sqrt(3) / 2)), z=self.z,
-                                    refractive_index=self.refractive_index, name="%s_circle_%d" % (self.name, flag),
-                                    axis="z", grid=self.grid, priority=self.priority)
-                    flag += 1
-                    self._internal_objects.append(circle)
-                    circle = Circle(radius=self.radius, length=self.zlength, x=int(bd.round(self.x + j * self.a)),
-                                    y=int(bd.round(self.y - i * self.a * bd.sqrt(3) / 2)), z=self.z,
-                                    refractive_index=self.refractive_index, name="%s_circle_%d" % (self.name, flag),
-                                    axis="z", grid=self.grid, priority=self.priority)
-                    flag += 1
-                    self._internal_objects.append(circle)
+        for i in range(1-self.n_side, self.n_side):
+            nx = 2*self.n_side-1-abs(i)
+            y = self.y + round(i * self._row_pitch * math.sqrt(3) / 2)
+            for col in range(nx):
+                j = col - (nx-1)/2
+                if abs(i) < self.H_number and abs(j) < self.H_number-abs(i)/2:
+                    continue
+                x = self.x + round(j * self.a)
+                layer = Circle(radius=self.radius, length=self.zlength, x=x, y=y, z=self.z,
+                               refractive_index=self.refractive_index,
+                               name=f"{self.name}_circle_{len(self._internal_objects)}",
+                               axis="z", grid=self.grid, priority=self.priority)
+                self._internal_objects.append(layer)
 
 
 

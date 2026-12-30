@@ -1,5 +1,6 @@
 from .waveguide import Waveguide
 from . import sbend
+import numpy as np
 import photfdtd.fdtd.backend as bd
 
 
@@ -36,7 +37,10 @@ class Taper(Waveguide):
         if xlength_lower == None:
             xlength_lower = width
 
-        # if xlength_high >= xlength_low:
+        xlength_upper, xlength_lower = grid._handle_unit(
+            [xlength_upper, xlength_lower], grid._grid.grid_spacing_x)
+        if min(xlength_upper, xlength_lower) < 1:
+            raise ValueError("Both taper widths must span at least one cell")
         xlength = max(xlength_upper, xlength_lower)
         width = min(xlength_upper, xlength_lower)
         self.direction = bool(xlength_upper >= xlength_lower)
@@ -47,48 +51,18 @@ class Taper(Waveguide):
         super().__init__(xlength, ylength, zlength, x, y, z, width, name, refractive_index, grid=grid, priority=priority)
 
     def _compute_permittivity(self):
-
-        z = bd.linspace(0, self.zlength, self.zlength)
-        x = bd.linspace(0, self.xlength, self.xlength)
-        Z, X = bd.meshgrid(z, x, indexing="ij")
-
-        m = bd.zeros((self.xlength, self.ylength, self.zlength))
-
-        if self.direction:
-            # 开口向z正方向
-            for i in range(self.zlength):
-                for j in range(self.xlength):
-                    if (
-                            Z[i, j] * (self.width / 2 - self.xlength / 2) / self.zlength
-                            + self.xlength / 2
-                            - self.width / 2
-                            <= X[i, j]
-                            <= Z[i, j] * (-self.width / 2 + self.xlength / 2) / self.zlength
-                            + self.xlength / 2
-                            + self.width / 2
-                    ):
-                        m[j, :, i] = True
-
+        if self.zlength < 1:
+            raise ValueError("Taper length must span at least one cell")
+        widths = np.rint(np.linspace(self.width, self.xlength, self.zlength)).astype(int)
         if not self.direction:
-            # 开口向z负方向
-            for i in range(self.zlength):
-                for j in range(self.xlength):
-                    if (
-                            Z[self.zlength - i - 1, j] * (self.width / 2 - self.xlength / 2) / self.zlength
-                            + self.xlength / 2
-                            - self.width / 2
-                            <= X[i, j]
-                            <= Z[self.zlength - i - 1, j] * (-self.width / 2 + self.xlength / 2) / self.zlength
-                            + self.xlength / 2
-                            + self.width / 2
-                    ):
-                        m[j, :, i] = True
-
-        permittivity = bd.ones((self.xlength, self.ylength, self.zlength))
-        permittivity += m * (self.refractive_index ** 2 - 1)
-        permittivity += (1 - m) * (self.background_index ** 2 - 1)
-
-        self.permittivity = permittivity
+            widths = widths[::-1]
+        # Tie-breaking at a half cell agrees with Waveguide's integer
+        # centre convention, including a one-cell entrance.
+        low = self.xlength//2-widths//2
+        x = np.arange(self.xlength)[:, None, None]
+        self._material_mask = bd.array((x >= low) & (x < low+widths)) != 0
+        self.permittivity = bd.ones((self.xlength, self.ylength, self.zlength))*self.background_index**2
+        self.permittivity += self._material_mask*(self.refractive_index**2-self.background_index**2)
 
 
 class Ysplitter(Waveguide):
@@ -163,101 +137,29 @@ class Ysplitter(Waveguide):
                          width, name, refractive_index, grid=grid, reset_xyz=False, priority=priority)
 
     def _set_objects(self):
-
-        """"""
-        if self.direction == 1:
-            waveguide = Waveguide(
-                xlength=self.width,
-                ylength=self.ylength,
-                zlength=self.zlength_waveguide,
-                x=self.x,
-                y=self.y,
-                z=self.z - int(self.zlength_taper / 2 + self.zlength_waveguide / 2),
-                width=self.width,
-                name="%s_waveguide" % self.name,
-                refractive_index=self.refractive_index,
-                grid=self.grid,
-                priority=self.priority
-            )
-            taper = Taper(xlength=self.xlength_taper, width=self.width, ylength=self.ylength,
-                          zlength=self.zlength_taper + 2, x=self.x, y=self.y, z=self.z, name="%s_taper" % self.name,
-                          refractive_index=self.refractive_index, grid=self.grid, priority=self.priority)
-            sbend1 = sbend.Sbend(
-                xlength=self.xlength_sbend,
-                ylength=self.ylength,
-                zlength=self.zlength_sbend,
-                x=self.x + int(self.xlength_taper / 2 + self.xlength_sbend / 2) - self.width_sbend,
-                y=self.y,
-                z=self.z + int(self.zlength_taper / 2 + self.zlength_sbend / 2),
-                direction=self.direction,
-                width=self.width_sbend,
-                name="%s_sbend1" % self.name,
-                refractive_index=self.refractive_index,
-                grid=self.grid,
-                center_postion=True,
-                priority=self.priority
-            )
-            sbend2 = sbend.Sbend(
-                xlength=self.xlength_sbend,
-                ylength=self.ylength,
-                zlength=self.zlength_sbend,
-                x=self.x - int(self.xlength_taper / 2 + self.xlength_sbend / 2) + self.width_sbend,
-                y=self.y,
-                z=self.z + int(self.zlength_taper / 2 + self.zlength_sbend / 2),
-                direction=-self.direction,
-                width=self.width_sbend,
-                name="%s_sbend2" % self.name,
-                refractive_index=self.refractive_index,
-                grid=self.grid,
-                center_postion=True,
-                priority=self.priority
-            )
-        else:
-            waveguide = Waveguide(
-                xlength=self.width,
-                ylength=self.ylength,
-                zlength=self.zlength_waveguide,
-                x=self.x,
-                y=self.y,
-                z=self.z + int(self.zlength_waveguide / 2 + self.zlength_taper / 2),
-                width=self.width,
-                name="%s_waveguide" % self.name,
-                refractive_index=self.refractive_index,
-                grid=self.grid,
-                priority=self.priority
-            )
-            taper = Taper(xlength=self.xlength_taper, width=self.width, ylength=self.ylength,
-                          zlength=self.zlength_taper, x=self.x, y=self.y, z=self.z, name="%s_trapezoid" % self.name,
-                          refractive_index=self.refractive_index, grid=self.grid, priority=self.priority)
-            sbend1 = sbend.Sbend(
-                xlength=self.xlength_sbend,
-                ylength=self.ylength,
-                zlength=self.zlength_sbend,
-                x=self.x + int(self.xlength_taper / 2 + self.xlength_sbend / 2 - self.width_sbend),
-                y=self.y,
-                z=self.z - int(self.zlength_taper / 2) - int(self.zlength_sbend / 2),
-                direction=self.direction,
-                width=self.width,
-                name="%s_sbend1" % self.name,
-                refractive_index=self.refractive_index,
-                grid=self.grid,
-                center_postion=True,
-                priority=self.priority
-            )
-            sbend2 = sbend.Sbend(
-                xlength=self.xlength_sbend,
-                ylength=self.ylength,
-                zlength=self.zlength_sbend,
-                x=self.x - int(self.xlength_taper / 2 + self.xlength_sbend / 2 - self.width_sbend),
-                y=self.y,
-                z=self.z - int(self.zlength_taper / 2) - int(self.zlength_sbend / 2),
-                direction=-self.direction,
-                width=self.width,
-                name="%s_sbend2" % self.name,
-                refractive_index=self.refractive_index,
-                grid=self.grid,
-                center_postion=True,
-                priority=self.priority
-            )
-
-        self._internal_objects = [waveguide, taper, sbend1, sbend2]
+        """Adjacent half-open intervals with exactly mirrored z order."""
+        if self.direction not in (1, -1):
+            raise ValueError("Y splitter direction must be +1 or -1")
+        forward = self.direction == 1
+        taper_start = self.z-self.zlength_taper//2
+        taper_stop = taper_start+self.zlength_taper
+        stem = taper_start-self.zlength_waveguide if forward else taper_stop
+        branches = taper_stop if forward else taper_start-self.zlength_sbend
+        common = dict(grid=self.grid, y=self.y, ylength=self.ylength,
+                      priority=self.priority, refractive_index=self.refractive_index)
+        guide = Waveguide(xlength=self.width, zlength=self.zlength_waveguide,
+                          x=self.x, z=stem+self.zlength_waveguide//2,
+                          name=self.name+"_waveguide", **common)
+        taper = Taper(xlength_upper=self.xlength_taper if forward else self.width,
+                      xlength_lower=self.width if forward else self.xlength_taper,
+                      zlength=self.zlength_taper, x=self.x, z=self.z,
+                      name=self.name+("_taper" if forward else "_trapezoid"), **common)
+        low = self.x-self.xlength_taper//2
+        starts = (low+self.xlength_taper-self.width_sbend, low+self.width_sbend-self.xlength_sbend)
+        self._internal_objects = [guide, taper]
+        for i, start in enumerate(starts):
+            self._internal_objects.append(sbend.Sbend(
+                xlength=self.xlength_sbend, zlength=self.zlength_sbend,
+                x=start+self.xlength_sbend//2, z=branches+self.zlength_sbend//2,
+                direction=self.direction if i==0 else -self.direction,
+                width=self.width_sbend, name=f"{self.name}_sbend{i+1}", **common))

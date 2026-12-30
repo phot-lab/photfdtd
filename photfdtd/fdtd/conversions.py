@@ -44,7 +44,7 @@ def simH_to_worldH(input):
 
 
 def worldH_to_simH(input):
-    return sqrt(const.eps0) * input
+    return sqrt(const.mu0) * input
 
 
 def letter_to_number(input):

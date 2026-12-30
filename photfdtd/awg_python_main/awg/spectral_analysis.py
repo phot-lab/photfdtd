@@ -12,107 +12,65 @@ class Analyse:
     """
 
     def __init__(self, results,lambda_c, channel_spacing):
-        lmbda = results.wavelength  # 光谱图里面的波长数据
-        print("lmbda:",lmbda)
-        T = abs(results.transmission)  # 光谱图里面的透射率数据
+        x = np.asarray(results.wavelength, float)
+        T = np.asarray(results.transmission)
+        if (x.ndim != 1 or x.size < 2 or np.any(np.diff(x)<=0) or T.ndim != 2 or
+                not T.shape[1] or T.shape[0] != x.size or not np.isfinite(x).all() or
+                not np.isfinite(T).all() or np.any(T.imag) or np.any(T.real < 0) or channel_spacing <= 0):
+            raise ValueError("Require increasing wavelengths and a real, nonnegative power spectrum")
+        # Wavelengths in um. Bandwidths and spacings in nm. Missing
+        # crossings, fully dark channels and absent neighbours use NaN.
+        with np.errstate(divide="ignore"):
+            db = 10*np.log10(T.real)
+        channels = db.shape[1]
+        self.ILs = list(-np.max(db, axis=0))
+        self.IL = max(self.ILs)
+        self.NU = self.IL-min(self.ILs) if np.isfinite(self.IL) else np.nan
+        self.BW1s, self.BW3s, self.center_wavelengths = [], [], []
+        for ch in range(channels):
+            trace = db[:,ch]
+            peak = int(trace.argmax())
+            def crossing(direction, drop):
+                if not np.isfinite(trace[peak]):
+                    return np.nan
+                target = trace[peak]-drop
+                for i in range(peak+direction, x.size if direction>0 else -1, direction):
+                    if trace[i] <= target:
+                        j = i-direction
+                        if np.isneginf(trace[i]):
+                            # An exact zero cannot be interpolated in dB.
+                            fraction = 1-10**((target-trace[j])/10)
+                        else:
+                            fraction = (target-trace[j])/(trace[i]-trace[j])
+                        return x[j]+fraction*(x[i]-x[j])
+                return np.nan
+            for drop, widths in ((1,self.BW1s),(3,self.BW3s)):
+                left, right = crossing(-1,drop), crossing(1,drop)
+                widths.append(1000*(right-left))
+            self.center_wavelengths.append(.5*(right+left))
 
-        TdB = 10 * np.log10(T)  # 转换为 dB 单位
-        num_channels = np.shape(T)[1]  # 获取通道数目
-        center_channel = int(num_channels / 2) - 1 if num_channels % 2 == 0 else int(num_channels / 2)  # 中心通道的索引
-        # 各通道插入损耗（单位 dB）、3dB 带宽（单位 nm）、1dB 带宽（单位 nm）、中心波长（单位 μm）
-        self.ILs = [np.max(TdB[:, i])for i in range(num_channels)]#插入损耗（单位 dB）,因为TdB进行了模操作，所以负数变成正数
-        self.IL = max(self.ILs) # AWG的插入损耗（单位 dB），即所有通道中插入损耗最大的值（单位 dB）
-        self.BW3s = []  # 各通道的 3dB 带宽（单位 nm）
-        self.BW1s = []  # 各通道的 1dB 带宽（单位 nm）
-        self.center_wavelengths = []  # 各通道的中心波长（单位 μm）
-        for ch in range(num_channels):
-            t = TdB[:, ch] - self.ILs[ch]  # 归一化每个通道传输曲线
-            ic = np.argmax(t)  # 最大值索引（中心）
-            # 3dB 带宽
-            try:
-                ia3 = np.argwhere(t[:ic + 1] < -3)[-1][0]
-                ib3 = ic + np.argwhere(t[ic:] < -3)[1][0]
-                bw3 = (lmbda[ib3] - lmbda[ia3]) * 1e3  # nm
-            except IndexError:
-                bw3 = 0
-            self.BW3s.append(bw3)
-            # 1dB 带宽
-            try:
-                ia1 = np.argwhere(t[:ic + 1] < -1)[-1][0]
-                ib1 = ic + np.argwhere(t[ic:] < -1)[1][0]
-                bw1 = (lmbda[ib1] - lmbda[ia1]) * 1e3  # nm
-            except IndexError:
-                bw1 = 0
-            self.BW1s.append(bw1)
-            # 中心波长
-            try:
-                cwl = (lmbda[ia3] + lmbda[ib3]) / 2  # um
-            except:
-                cwl = lmbda[ic]
-            self.center_wavelengths.append(cwl)
-        self.BW3 = min(self.BW3s)#带宽是指AWG各个通道带宽之最差情况,即最小值
-        self.BW1 = min(self.BW1s)
-        self.center_wavelength = self.center_wavelengths[center_channel] #中心通道的中心波长作为中心波长
+        self.BW3, self.BW1 = np.min(self.BW3s), np.min(self.BW1s)
+        centers = np.asarray(self.center_wavelengths)
+        self.center_wavelength = np.mean(centers[(channels-1)//2:channels//2+1])
+        self.CS = 1000*np.mean(np.diff(np.sort(centers))) if channels>1 else np.nan
+        self.AXs, self.NXs = [], []
+        order = np.sign(centers[-1]-centers[0]) if channels>1 and np.isfinite(centers[[0,-1]]).all() else 1
+        for ch in range(channels):
+            center = lambda_c + order*(ch-(channels-1)/2)*channel_spacing
+            half = channel_spacing/8
+            idx = np.abs(x-center) <= half
+            distance = abs(np.arange(channels)-ch)
+            for neighbors, out in ((distance==1,self.AXs), (distance>1,self.NXs)):
+                if (not idx.any() or not neighbors.any() or x[0] > center-half or
+                        x[-1] < center+half or not np.isfinite(db[idx,ch]).all()):
+                    out.append(np.nan)
+                else:
+                    leakage = np.max(db[np.ix_(idx,neighbors)], axis=1)
+                    out.append(np.min(db[idx,ch]-leakage))
+        self.AX = np.min(self.AXs)
+        self.NX = np.nan if channels < 3 else np.min([v for i,v in enumerate(self.NXs)
+                                                      if max(i,channels-1-i)>1])
 
-        # 非均匀性、通道间距、串扰初始化
-        self.NU = 0
-        self.CS = 0
-        self.AX = 0
-        self.NX = -100
-
-        #插入损耗非均匀性（Loss non-uniformity，NU）：所有通道插入损耗之间的最大差值,单位: dB
-        self.NU =abs(max(self.ILs) - min(self.ILs))
-
-        # 计算通道间隔(Channel spacing,CS),单位 nm
-        center_wavelengths_nm = np.array(self.center_wavelengths) * 1e3  # um -> nm
-        channel_spacings = np.diff(np.sort(center_wavelengths_nm))
-        if len(channel_spacings) > 0:
-            self.CS = np.mean(channel_spacings)
-        else:
-            self.CS = 0
-
-        #相邻通道串扰：self.AX,非相邻通道串扰：self.NX
-        self.AXs = []  # 每个通道的相邻串扰值（单位 dB）
-        self.NXs = []  # 每个通道的非相邻串扰值（单位 dB）
-        lambda_c_um = lambda_c  # 中心波长(单位 um)
-        delta_um = channel_spacing  # 通道间隔(单位 um)
-        passband_width = delta_um / 4  # 通带：以ITU-T 波长为中心,通常为ITU-T波长或者频率通道间隔的四分之一
-        itu_centers = [lambda_c_um + (ch - center_channel) * delta_um for ch in range(num_channels)]## ITU中心波长列表
-        for ch in range(num_channels):
-            xt_left = xt_right = float('inf')
-            lambda_ch = itu_centers[ch]
-            wl_min = lambda_ch - passband_width / 2
-            wl_max = lambda_ch + passband_width / 2
-            indices = np.where((lmbda >= wl_min) & (lmbda <= wl_max))[0]
-            if len(indices) == 0:
-                self.AXs.append(0)
-                self.NXs.append(0)
-                continue
-            IL_main = np.max(TdB[indices, ch])
-            # 相邻串扰计算
-            if ch > 0:
-                IL_left = np.min(TdB[indices, ch - 1])#左相邻串扰为本通道在通带内的最大插入损耗与左边相邻通带内的最小插入损耗之差
-                xt_left = IL_main - IL_left
-            if ch < num_channels - 1:
-                IL_right = np.min(TdB[indices, ch + 1])#右相邻串扰：本通道在通带内的最大插入损耗与右边相邻子通带内的最小插入损耗之差
-                xt_right = IL_main - IL_right
-            xt_adj = min(xt_left, xt_right)#相邻串扰为右相邻串扰和左相邻串扰中的最小值
-            self.AXs.append( xt_adj)
-            # 非相邻串扰计算：非相邻串扰为本通道在通带内的最大插入损耗与所有非相邻通带内的最小插入损耗之差
-            non_adjacent_ils = []
-            for other in range(num_channels):
-                if abs(other - ch) > 1:
-                   il_other = np.min(TdB[indices, other])
-                   non_adjacent_ils.append(il_other)
-            if non_adjacent_ils:
-                xt_nonadj = IL_main - min(non_adjacent_ils)
-            else:
-                xt_nonadj = 0
-            self.NXs.append(xt_nonadj)
-        self.AX = min(self.AXs)#相邻通道串扰是各个通道相邻串扰的最小值。单位为分贝(dB)
-        self.NX = min(self.NXs)#非相邻通道串扰为各个通道非相邻串扰的最小值，单位为分贝(dB)
-
-        # 汇总指标值
         self.Value = [
             self.IL,
             self.NU,
@@ -132,8 +90,8 @@ class Analyse:
             ['Channel spacing [nm]', self.CS],
             ['3dB bandwidth [nm]', self.BW3],
             ['1dB bandwidth [nm]', self.BW1],
-            ['Adjacent crosstalk level [dB]', self.AX],
-            ['Non-adjacent crosstalk level [dB]', self.NX],
+            ['Adjacent isolation [dB]', self.AX],
+            ['Non-adjacent isolation [dB]', self.NX],
         ]
 
 

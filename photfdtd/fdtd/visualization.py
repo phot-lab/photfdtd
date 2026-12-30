@@ -31,6 +31,18 @@ import numpy as np
 # 2D visualization function
 
 
+def _energy_slice(grid, region):
+    """Native Yee half-step diagnostic for lossless, nondispersive media.
+
+    E and H are staggered. A single frame cannot reconstruct collocated energy.
+    """
+    inv_eps = grid.inverse_permittivity_region(region)
+    inv_mu = grid._inverse_permeability
+    if inv_mu.ndim != 1:
+        inv_mu = inv_mu[region]
+    return .5 * bd.sum(abs(grid.E[region])**2/inv_eps + abs(grid.H[region])**2/inv_mu, -1)
+
+
 def plot_structure(
         grid,
         x=None,
@@ -137,7 +149,7 @@ def plot_structure(
     if not show_energy:
         grid_energy = bd.zeros_like(grid.E[region + (-1,)]).T
     else:
-        grid_energy = bd.sum(grid.E[region] ** 2 + grid.H[region] ** 2, -1).T
+        grid_energy = _energy_slice(grid, region).T
     if x is not None:
         assert grid.Ny > 1 and grid.Nz > 1
         xlabel, ylabel = "y/um", "z/um"
@@ -193,8 +205,6 @@ def plot_structure(
                 _x = source.x
                 _y = source.y
             plt.plot(_x - 0.5, _y - 0.5, lw=3, marker="o", color=srccolor)
-            # 由于grid_energy在前面被转置，这里必须对_x与_y做替换
-            grid_energy[_y, _x] = 0  # do not visualize energy at location of source
         elif isinstance(source, PlaneSource):
             if x is not None:
                 _x = (
@@ -355,24 +365,19 @@ def plot_structure(
         cmap_norm = LogNorm(vmin=1e-4, vmax=grid_energy.max() + 1e-4)
     plt.imshow(bd.numpy(grid_energy), cmap=cmap, interpolation="sinc", norm=cmap_norm)
     # 由于在前面对grid_energy做了转置，所以grid_energy.shape[0]实际上是竖直方向而grid_energy.shape[1]是水平方向
-    if grid_energy.shape[1] * grid.grid_spacing < 10e-6:
-        xticks = bd.arange(0, grid_energy.shape[1], int((1e-6) / grid.grid_spacing))
-    else:
-        xticks = bd.arange(0, grid_energy.shape[1], int((10e-6) / grid.grid_spacing))
-        
-    if grid_energy.shape[0] * grid.grid_spacing < 10e-6:
-        yticks = bd.arange(0, grid_energy.shape[0], int((1e-6) / grid.grid_spacing))
-    else:
-        yticks = bd.arange(0, grid_energy.shape[0], int((10e-6) / grid.grid_spacing))
+    dx, dy = [getattr(grid, "grid_spacing_"+a) for a, point in zip("xyz", (x, y, z))
+              if point is None]
 
-    xlabels = xticks * grid.grid_spacing * 1e6
-    ylabels = yticks * grid.grid_spacing * 1e6
-    xlabels = bd.numpy(round(xlabels)).astype(int).tolist()
-    ylabels = bd.numpy(round(ylabels)).astype(int).tolist()
-
-    #
-    plt.xticks(xticks, xlabels)
-    plt.yticks(yticks, ylabels)
+    def ticks(n, step):
+        positions = np.arange(0, n, max(1, int((1e-6 if n*step < 10e-6 else 10e-6)/step)))
+        return positions, np.round(positions*step*1e6, 4)
+    if getattr(grid,"nonuniform",False):
+        # Detector and boundary overlays are drawn in cell index space.
+        plt.xlabel("Cell index")
+        plt.ylabel("Cell index")
+    else:
+        plt.xticks(*ticks(grid_energy.shape[1], dx))
+        plt.yticks(*ticks(grid_energy.shape[0], dy))
     # # finalize the plot
     # plt.ylabel(xlabel)
     # plt.xlabel(ylabel)
@@ -480,7 +485,10 @@ def plot_n(grid,
     axis = axis.lower()
     region = [slice(None)] * 3
     region["xyz".index(axis)] = axis_index
-    n = bd.sqrt(1 / bd.to_float(grid.inverse_permittivity_region(tuple(region))))
+    inv_mu = grid._inverse_permeability
+    if inv_mu.ndim != 1:
+        inv_mu = inv_mu[tuple(region)]
+    n = bd.sqrt(1 / (grid.inverse_permittivity_region(tuple(region))*inv_mu))
     x = n.shape[0]
     y = n.shape[1]
 
@@ -503,13 +511,18 @@ def plot_n(grid,
         plt.ylabel('y/um')
         x_stick = x * grid.grid_spacing_x * 1e6
         y_stick = y * grid.grid_spacing_y * 1e6
-    plt.imshow(bd.numpy(n[:, :, 0]), cmap=cm.jet, origin="lower",
-               extent=[0, x_stick, 0, y_stick])
+    if getattr(grid,"nonuniform",False):
+        u,v = [grid.coordinates(a)*1e6 for a in "xyz" if a!=axis]
+        plt.pcolormesh(u,v,bd.numpy(n[:,:,0]),cmap=cm.jet,shading="flat")
+        plt.gca().set_aspect("equal")
+    else:
+        plt.imshow(bd.numpy(n[:, :, 0]), cmap=cm.jet, origin="lower",
+                   extent=[0, x_stick, 0, y_stick])
     plt.clim([bd.min(n).item(), bd.max(n).item()])
     plt.colorbar()
-    plt.title("refractive_index_real")
+    plt.title("sqrt(epsilon_x mu_x) · isotropic refractive index")
     # 保存图片
-    plt.savefig(fname='%s\\%s_%s=%d.png' % (filepath, 'index', axis, axis_index))
+    plt.savefig(fname=os.path.join(filepath, f"index_{axis}={axis_index}.png"))
 
     plt.show()
     plt.clf()
@@ -543,53 +556,23 @@ def dB_map_2D(block_det=None, interpolation="spline16", axis="z", field="E", fie
     # TODO: convert all 2D slices (y-z, x-z plots) into x-y plot data structure
     plt.ioff()
     plt.close()
-    a = []  # array to store wave intensities
-    # 首先计算仿真空间上每一点在所有时间上的最大值与最小值之差
-
+    if field_axis not in ("x", "y", "z"):
+        raise ValueError("Select an x, y or z field component")
+    data = np.asarray(block_det)
+    if data.ndim != 5 or not np.isrealobj(data):
+        raise ValueError("Expected a real-valued block recording")
     if not axis:
-        # Tell which dimension to draw automatically
-        shape = block_det.shape
-        dims_with_size_one = [i for i, size in enumerate(shape[1:], start=1) if size == 1]
-        axis_number = dims_with_size_one[0]
-        axis = conversions.number_to_letter(axis_number)
-
-    choose_axis = conversions.letter_to_number(field_axis)
-
-    if axis == "z":
-        for i in tqdm(range(len(block_det[0]))):
-            a.append([])
-            for j in range(len(block_det[0][0])):
-                temp = [x[i][j][0][choose_axis] for x in block_det]
-                a[i].append(max(temp) - min(temp))
-    elif axis == "x":
-        for i in tqdm(range(len(block_det[0][0]))):
-            a.append([])
-            for j in range(len(block_det[0][0][0])):
-                temp = [x[0][i][j][choose_axis] for x in block_det]
-                a[i].append(max(temp) - min(temp))
-    elif axis == "y":
-        for i in tqdm(range(len(block_det[0]))):
-            a.append([])
-            for j in range(len(block_det[0][0][0])):
-                temp = [x[i][0][j][choose_axis] for x in block_det]
-                a[i].append(max(temp) - min(temp))
-
-    peakVal, minVal = max(map(max, a)), min(map(min, a))
-    # print(
-    #     "Peak at:",
-    #     [
-    #         [[i, j] for j, y in enumerate(x) if y == peakVal]
-    #         for i, x in enumerate(a)
-    #         if peakVal in x
-    #     ],
-    # )
-    # 然后做对数计算
-    if minVal == 0:
-        raise RuntimeError("minVal == 0, impossible to draw a dB map")
-    a = 10 * log10([[y / minVal for y in x] for x in a])
-
-    # plt.title("dB map of Electrical waves in detector region")
-    plt.imshow(transpose(a), cmap="inferno", interpolation=interpolation)
+        axis = "xyz"[data.shape[1:4].index(1)]
+    values = np.squeeze(data[..., "xyz".index(field_axis)], axis=1+"xyz".index(axis))
+    amplitude = np.ptp(values, axis=0)
+    peak = float(np.max(amplitude))
+    if not np.isfinite(peak) or peak <= 0:
+        raise ValueError("A relative dB map needs a finite nonzero field swing")
+    with np.errstate(divide="ignore"):
+        a = 20 * np.log10(amplitude / peak)
+    # Zero swing has a true level of -inf. Floor only the displayed image.
+    displayed = np.maximum(a, -300.)
+    plt.imshow(displayed.T, cmap="inferno", interpolation=interpolation)
     plt.ylim(-1, a.shape[1])
     if axis == "z":
         plt.xlabel('X/grids')
@@ -601,12 +584,16 @@ def dB_map_2D(block_det=None, interpolation="spline16", axis="z", field="E", fie
         plt.xlabel('X/grids')
         plt.ylabel('Z/grids')
     cbar = plt.colorbar()
-    # cbar.ax.set_ylabel("dB scale", rotation=270)
+    cbar.ax.set_ylabel("Peak-to-peak amplitude (dB re. maximum)")
     # plt.show()
     if save:
         fieldaxis = field + field_axis
-        plt.savefig(fname='%s//dB_map_%s, detector_name=%s, time=%i.png' % (folder, fieldaxis, name_det, total_time))
+        if not folder:
+            from .._paths import new_output_dir
+            folder = new_output_dir("detector")
+        plt.savefig(fname=os.path.join(folder, f"dB_map_{fieldaxis}, detector_name={name_det}, time={total_time}.png"))
     plt.close()
+    return a
 
 
 def plot_detection(detector_dict=None, specific_plot=None):
@@ -714,33 +701,8 @@ def dB_map(grid=None, folder=None, axis=None, field="E", field_axis="z",
 
 
     """
-    print("Drawing dB map is not available currently.")
-    return
-    # FIXME: not available currently because the way of saving detector data has changed to read from h5 file.
-    #  由于detector数据保存方式的修改，该函数目前无法使用。需要读取h5文件
-    if not axis:
-        # Tell which dimension to draw automatically
-        dims_with_size_one = [i for i, size in enumerate(grid._grid.inverse_permittivity.shape) if size == 1]
-        if not dims_with_size_one:
-            raise ValueError("Parameter 'axis' should not be None for 3D simulation")
-        axis = conversions.number_to_letter(dims_with_size_one[0])
-    if not folder:
-        folder = grid.folder
-    if not total_time:
-        total_time = grid._grid.time_passed
-    for detector in grid._grid.detectors:
-        if isinstance(detector, fdtd.detectors.BlockDetector):
-            fdtd.dB_map_2D(block_det=bd.array([x for x in detector.detector_values()["%s" % field]]),
-                           interpolation=interpolation, axis=axis, field=field, field_axis=field_axis,
-                           save=save, folder=folder, name_det=detector.name, total_time=total_time)
+    return grid.dB_map(grid, folder, axis, field, field_axis, interpolation, total_time, save)
 
-        # dic[detector.name + " (E)"] = bd.array([x for x in detector.detector_values()["E"]])
-        # dic[detector.name + " (H)"] = bd.array([x for x in detector.detector_values()["H"]])
-    # if block_det != None:
-    #     data = block_det
-    #     name_det = block_det.name
-    # else:
-    #     data = data[name_det + " (%s)" % field]
 
 def plot_field(grid=None, axis="y", axis_index=0, field="E", field_axis=None, folder=None, cmap="jet",
                show_geometry=True, show_field=True, vmax=None, vmin=None):
@@ -750,7 +712,7 @@ def plot_field(grid=None, axis="y", axis_index=0, field="E", field_axis=None, fo
     @param show_field: bool 是否绘制场
     @param grid: Photfdtd.Grid
     @param field: "E"或"H"
-    @param field_axis: {x,y,z,None} of E or H, if None, the energy intensity of E or H will be plotted
+    @param field_axis: x/y/z component, or None for squared field magnitude in simulation units.
     @param axis: "x"或"y"或"z"表示绘制哪个截面
     @param axis_index: 例如绘制z=0截面 ，则axis设为"z"而axis_index为0
     @param folder: Optional. The folder path to save the dB map. Default to grid.folder. 保存图片的地址，默认为grid.folder
@@ -759,77 +721,24 @@ def plot_field(grid=None, axis="y", axis_index=0, field="E", field_axis=None, fo
     @param vmin: Optional. Min value of the color bar.
     """
 
-    if not show_field:
-        title = "%s=%i" % (axis, axis_index)
-    elif not field_axis:
-        title = "%s^2" % field
-    else:
-        title = f"{field}{field_axis}"
-    if not folder:
-        folder = grid.folder
+    if field not in ("E", "H") or field_axis not in (None, "x", "y", "z"):
+        raise ValueError("Choose E or H and an optional x, y or z component")
+    title = (f"{axis}={axis_index}" if not show_field else
+             f"{field}{field_axis}" if field_axis else f"{field}^2")
+    folder = folder or grid.folder
     background_index = grid.background_index
     grid = grid._grid
+    region = tuple(axis_index if a == axis else slice(None) for a in "xyz")
+    raw = getattr(grid, field)[region]
     if not show_field:
-        if axis == "z":
-            field = bd.zeros_like(grid.E[:, :, axis_index, 0])
-        elif axis == "y":
-            field = bd.zeros_like(grid.E[:, axis_index, :, 0])
-        elif axis == "x":
-            field = bd.zeros_like(grid.E[axis_index, :, :, 0])
+        field = bd.zeros_like(raw[...,0])
     else:
-        if field == "E":
-            if not field_axis:
-                # 能量
-                # TODO：这种算能量的方法对吗
-                if axis == "z":
-                    field = grid.E[:, :, axis_index, 0] ** 2 + grid.E[:, :, axis_index, 1] ** 2 + grid.E[:, :,
-                                                                                                  axis_index,
-                                                                                                  2] ** 2
-                elif axis == "y":
-                    field = grid.E[:, axis_index, :, 0] ** 2 + grid.E[:, axis_index, :, 1] ** 2 + grid.E[:,
-                                                                                                  axis_index,
-                                                                                                  :, 2] ** 2
-                elif axis == "x":
-                    field = grid.E[axis_index, :, :, 0] ** 2 + grid.E[axis_index, :, :, 1] ** 2 + grid.E[axis_index,
-                                                                                                  :,
-                                                                                                  :, 2] ** 2
-            else:
-                if axis == "z":
-                    field = grid.E[:, :, axis_index, ord(field_axis) - 120]
-                elif axis == "y":
-                    field = grid.E[:, axis_index, :, ord(field_axis) - 120]
-                elif axis == "x":
-                    field = grid.E[axis_index, :, :, ord(field_axis) - 120]
-        elif field == "H":
-            if not field_axis:
-                # 能量
-                if axis == "z":
-                    field = grid.H[:, :, axis_index, 0] ** 2 + grid.H[:, :, axis_index, 1] ** 2 + grid.H[:, :,
-                                                                                                  axis_index,
-                                                                                                  2] ** 2
-                elif axis == "y":
-                    field = grid.H[:, axis_index, :, 0] ** 2 + grid.H[:, axis_index, :, 1] ** 2 + grid.H[:,
-                                                                                                  axis_index,
-                                                                                                  :, 2] ** 2
-                elif axis == "x":
-                    field = grid.H[axis_index, :, :, 0] ** 2 + grid.H[axis_index, :, :, 1] ** 2 + grid.H[axis_index,
-                                                                                                  :,
-                                                                                                  :, 2] ** 2
-            else:
-                if axis == "z":
-                    field = grid.H[:, :, axis_index, ord(field_axis) - 120]
-                elif axis == "y":
-                    field = grid.H[:, axis_index, :, ord(field_axis) - 120]
-                elif axis == "x":
-                    field = grid.H[axis_index, :, :, ord(field_axis) - 120]
-        if not vmax:
-            # vmax = max(abs(field.min().item()), abs(field.max().item()))
+        field = (bd.sum(abs(raw)**2, -1) if field_axis is None else
+                 raw[..., "xyz".index(field_axis)])
+        if vmax is None:
             vmax = field.max().item()
-        if not vmin:
-            if not field_axis:
-                vmin = 0
-            else:
-                vmin = field.min().item()
+        if vmin is None:
+            vmin = 0 if field_axis is None else field.min().item()
 
     # 创建颜色图
     plt.figure()
@@ -843,25 +752,27 @@ def plot_field(grid=None, axis="y", axis_index=0, field="E", field_axis=None, fo
         x_stick = field.shape[0] * grid.grid_spacing_x * 1e6
         y_stick = field.shape[1] * grid.grid_spacing_y * 1e6
     field = bd.numpy(field)
-    plt.imshow(bd.transpose(field), vmin=vmin, vmax=vmax, cmap=cmap,
-               extent=[0, x_stick, 0, y_stick],
-               origin="lower")  # cmap 可以选择不同的颜色映射
+    if getattr(grid,"nonuniform",False):
+        u,v = [grid.coordinates(a)*1e6 for a in "xyz" if a!=axis]
+        plt.pcolormesh(u,v,field.T,vmin=vmin,vmax=vmax,cmap=cmap,shading="flat")
+        plt.gca().set_aspect("equal")
+    else:
+        u = np.linspace(0,x_stick,field.shape[0]+1)
+        v = np.linspace(0,y_stick,field.shape[1]+1)
+        plt.imshow(field.T, vmin=vmin, vmax=vmax, cmap=cmap,
+                   extent=[0, x_stick, 0, y_stick],origin="lower")
     if show_field:
         cbar = plt.colorbar()
     if show_geometry:
-        region = [slice(None)] * 3
-        region["xyz".index(axis)] = axis_index
-        inv_eps = grid.inverse_permittivity_region(tuple(region))
-        n_to_draw = bd.sqrt(1 / bd.to_float(inv_eps[..., -1]))
-
-        # 创建轮廓数据
-        contour_data = bd.where(n_to_draw != bd.array(background_index), 1, 0)
-
-        plt.contour(
-            bd.numpy(bd.linspace(0, x_stick, field.shape[0])),
-            bd.numpy(bd.linspace(0, y_stick, field.shape[1])),
-            bd.numpy(contour_data.T),
-            colors='black', linewidths=1)
+        inv_eps = grid.inverse_permittivity_region(region)
+        inv_mu = grid._inverse_permeability
+        if inv_mu.ndim != 1:
+            inv_mu = inv_mu[region]
+        n_to_draw = np.sqrt(1 / bd.numpy(inv_eps*inv_mu)[..., 0])
+        contour_data = ~np.isclose(n_to_draw, bd.numpy(background_index))
+        if contour_data.any() and not contour_data.all():
+            plt.contour(.5*(u[1:]+u[:-1]),.5*(v[1:]+v[:-1]),
+                        contour_data.T, levels=[.5], colors="black", linewidths=1)
 
     # plt.ylim(-1, field.shape[1])
     # Make the figure full the canvas让画面铺满整个画布
@@ -892,55 +803,25 @@ def plot_field(grid=None, axis="y", axis_index=0, field="E", field_axis=None, fo
 
 def plot_fieldtime(grid=None, folder=None, field_axis="z", field="E", index=None, index_3d=None, name_det=None):
     """
-    Draw and save the field vs time of a point, no use currently. 绘制监视器某一点的时域场图 没什么用
-    @param grid: Photfdtd.Grid
-    @param folder: Optional. The folder path to save the dB map. Default to grid.folder. 保存图片的地址，默认为grid.folder
-    @param data: read_simulation()读到的数据
-    @param field_axis: x, y, z of E or H
-    @param field: “E“或”H“
-    @param index: 用于线监视器，选择读取数据的点
-    @param index_3d: 三维数组：用于面监视器，选择读取数据的点
-    @param name_det: 监视器的名称
+    Plot a detector trace in SI with the physical time origin of its field.
     """
-    return
-    data = None
-    for detector in grid._grid.detectors:
-        if detector.name == name_det:
-            if field == "E":
-                data = bd.array(detector.real_E())
-            elif field == "H":
-                data = bd.array(detector.real_H())
-            else:
-                raise ValueError("Parameter field should be either 'E' or 'H")
-    if data is None:
-        print("ValueError when using plot_fieldtime: No detector named '%s'" % name_det)
-        return
-    if folder is None:
-        folder = grid.folder
-    plt.figure()
-
+    detector = next((d for d in grid._grid.detectors if d.name == name_det), None)
+    if detector is None or field not in ("E", "H"):
+        raise ValueError("Select a field detector and E or H")
+    data = detector.real_E() if field == "E" else detector.real_H()
     if data.ndim == 3:
-        if index == None:
-            index = int(data.shape[1] / 2)
-        plt.plot(range(len(data)), data[:, index, ord(field_axis) - 120], linestyle='-', label="Experiment")
-        plt.ylabel('%s%s' % (field, field_axis))
-        plt.xlabel("timesteps")
-        plt.title("%s%s-t" % (field, field_axis))
-        file_name = "%s%s" % (field, field_axis)
-        plt.savefig(os.path.join(folder, f"{file_name}.png"))
-        plt.close()
+        position = (data.shape[1]//2 if index is None else index,)
     else:
-        if index_3d == None:
-            index_3d = [int(data.shape[0] / 2), int(data.shape[1] / 2), int(data.shape[2] / 2)]
-        plt.plot(range(len(data)), data[:, index_3d[0], index_3d[1], index_3d[2], ord(field_axis) - 120],
-                 linestyle='-',
-                 label="Experiment")
-        plt.ylabel('%s%s' % (field, field_axis))
-        plt.xlabel("timesteps")
-        plt.title("%s%s-t" % (field, field_axis))
-        file_name = "%s%s" % (field, field_axis)
-        plt.savefig(os.path.join(folder, f"{file_name}.png"))
-        plt.close()
+        position = tuple(n//2 for n in data.shape[1:4]) if index_3d is None else tuple(index_3d)
+    values = data[(slice(None), *position, "xyz".index(field_axis))]
+    times = (np.arange(len(values)) + (.5 if field == "H" else 0))*grid._grid.time_step
+    fig, ax = plt.subplots()
+    ax.plot(times*1e15, values)
+    ax.set(xlabel="Time (fs)", ylabel=field+field_axis+(" (V/m)" if field == "E" else " (A/m)"))
+    fig.savefig(os.path.join(folder or grid.folder, field+field_axis+".png"))
+    plt.close(fig)
+    return times, values
+
 
 def visualize_single_detector(grid,
                               detector=None,
@@ -973,76 +854,52 @@ def visualize_single_detector(grid,
             if d.name == name_det:
                 detector = d
 
-    if name_det is None:
-        name_det = detector.name
-
-    if field == "E":
-        data = grid.read_detector(name_det=name_det)[0]
-    elif field == "H":
-        data = grid.read_detector(name_det=name_det)[1]
-    # if field == "E":
-    #     data = bd.array(detector.real_E())
-    # elif field == "H":
-    #     data = bd.array(detector.real_H())
-    else:
-        raise ValueError("Parameter field should be either 'E' or 'H")
-    data = bd.numpy(data)
-    # if data is None:
-    #     detector = grid._grid.detectors[0]
-    #     data = bd.array([x for x in detector.detector_values()["%s" % field]])
-
+    if detector is None:
+        if name_det or not grid._grid.detectors:
+            raise ValueError("Detector not found")
+        detector = grid._grid.detectors[0]
+    name_det = detector.name
+    if field not in ("E", "H"):
+        raise ValueError("Select E or H")
+    data = detector.real_E() if field == "E" else detector.real_H()
+    units = "V/m" if field == "E" else "A/m"
+    offset = 0 if field == "E" else .5
     shape = data.shape
     if data.ndim == 3:
         # 线监视器
-        if not index:
+        if index is None:
             index = int(shape[1] / 2)
         indexed_data = data[:, index, field_axis]
     elif data.ndim == 5:
         # 面监视器
-        if not index_3d:
+        if index_3d is None:
             index_3d = [int(shape[1] / 2), int(shape[2] / 2), int(shape[3] / 2)]
         indexed_data = data[:, index_3d[0], index_3d[1], index_3d[2], field_axis]
 
-    # Spectrum
-    # TODO: consider multiple sources?考虑有不同光源的情况？
-    source = grid._try_to_find_source()
     fr = FrequencyRoutines(grid._grid, objs=indexed_data)
-    spectrum_freqs, spectrum = fr.FFT(
-        freq_window_tuple=[source.frequency - source.bandwidth,
-                           source.frequency + source.bandwidth], )
-    # spectrum是复值
-
-    ### 试试ufdtd书中的方法，对空间中每个点的电场分别傅里叶变换
-    # F = bd.empty(shape=data[0].shape, dtype=object)
-    # for i in range(data[0].shape[0]):
-    #     for j in range(3):
-    #         fr = FrequencyRoutines(grid._grid, objs=data[:, i, j])
-    #         spectrum_freqs, spectrum = fr.FFT(
-    #             freq_window_tuple=[source.frequency - source.bandwidth,
-    #                             source.frequency + source.bandwidth], )
-    #         F[i, j] = abs(spectrum)
-    ###
-
-    # TODO: 目前只考虑了线监视器
-    length = bd.numpy(bd.linspace(0, shape[1], shape[1]) * grid._grid.grid_spacing_x)
-    time = bd.numpy(bd.linspace(0, shape[0], shape[0]) * grid._grid.time_step * 1e15)
+    spectrum_freqs, spectrum = fr.FFT(amplitude=True, offset_steps=offset)
+    spectrum_freqs, spectrum = spectrum_freqs[1:], spectrum[1:]
+    if data.ndim == 3:
+        coords = np.stack([np.asarray(getattr(detector, a))*getattr(grid._grid, "grid_spacing_"+a)
+                           for a in "xyz"], axis=1)
+        length = np.r_[0., np.cumsum(np.linalg.norm(np.diff(coords, axis=0), axis=1))]
+    time = (np.arange(shape[0])+offset) * grid._grid.time_step * 1e15
 
     # 创建一个画布，包含两个子图
     fig, axes = plt.subplots(2, 2, figsize=(12, 6))  # 1行2列的子图
 
     # 左侧子图: Space distribution at when the field is maximum
-    flattened_index = np.argmax(data)
-    time_step_max_field = np.unravel_index(flattened_index, data.shape)[0]
+    time_step_max_field = abs(indexed_data).argmax()
     if data.ndim == 3:
         axes[0][0].plot(length * 1e6, data[time_step_max_field, :, field_axis])
         # axes[0][0].set_xticks()  # 每隔10个显示一个刻度
         axes[0][0].set_xlabel('um')
-        axes[0][0].set_ylabel("E (V/m)")
-        axes[0][0].set_title(f"Space distribution of {name_det} at {time_step_max_field * grid._grid.time_step * 1e15} fs")
+        axes[0][0].set_ylabel(f"{field} ({units})")
+        axes[0][0].set_title(f"Space distribution of {name_det} at {time[time_step_max_field]} fs")
         axes[0][0].legend(["Detector profile"])
     elif data.ndim == 5:
         # 绘制 2D 颜色图
-        im = axes[0][0].imshow(bd.transpose(bd.squeeze(data[time_step_max_field, :, :, :, field_axis])), cmap="viridis", aspect="auto", origin="lower")
+        im = axes[0][0].imshow(np.squeeze(data[time_step_max_field, :, :, :, field_axis]).T, cmap="viridis", aspect="auto", origin="lower")
         # 添加颜色条
         plt.colorbar(im, ax=axes[0][0])
         # 设置标题和标签
@@ -1057,33 +914,33 @@ def visualize_single_detector(grid,
             axes[0][0].set_xlabel("X")
             axes[0][0].set_ylabel("Y")
         # axes[0][0].set_xticks()  # 每隔10个显示一个刻度
-        axes[0][0].set_title(f"Space distribution of {name_det} at {time_step_max_field * grid._grid.time_step * 1e15} fs")
+        axes[0][0].set_title(f"Space distribution of {name_det} at {time[time_step_max_field]} fs")
         axes[0][0].legend(["Detector profile"])
 
 
     # 右侧子图: Time Signal 图
     if data.ndim == 3:
-        axes[0][1].plot(time, data[:, index, 0], label="Ex")
-        axes[0][1].plot(time, data[:, index, 1], label="Ey")
-        axes[0][1].plot(time, data[:, index, 2], label="Ez")
+        axes[0][1].plot(time, data[:, index, 0], label=field+"x")
+        axes[0][1].plot(time, data[:, index, 1], label=field+"y")
+        axes[0][1].plot(time, data[:, index, 2], label=field+"z")
     else:
-        axes[0][1].plot(time, data[:, index_3d[0], index_3d[1], index_3d[2], 0], label="Ex")
-        axes[0][1].plot(time, data[:, index_3d[0], index_3d[1], index_3d[2], 1], label="Ey")
-        axes[0][1].plot(time, data[:, index_3d[0], index_3d[1], index_3d[2], 2], label="Ez")
+        axes[0][1].plot(time, data[:, index_3d[0], index_3d[1], index_3d[2], 0], label=field+"x")
+        axes[0][1].plot(time, data[:, index_3d[0], index_3d[1], index_3d[2], 1], label=field+"y")
+        axes[0][1].plot(time, data[:, index_3d[0], index_3d[1], index_3d[2], 2], label=field+"z")
     axes[0][1].set_xlabel('fs')
-    axes[0][1].set_ylabel("E (V/m)")
+    axes[0][1].set_ylabel(f"{field} ({units})")
     axes[0][1].set_title(f"Time Signal of {name_det}")
     axes[0][1].legend()
 
     # Spectrum
     axes[1][0].plot(spectrum_freqs * 1e-12, abs(spectrum))
     axes[1][0].set_xlabel('frequency (THz)')
-    axes[1][0].set_ylabel(f"|E{conversions.number_to_letter(field_axis)}| (V/m)")
+    axes[1][0].set_ylabel(f"|{field}{conversions.number_to_letter(field_axis)}| ({units})")
     axes[1][0].set_title(f"Spectrum of {name_det}")
 
     axes[1][1].plot(constants.c / spectrum_freqs * 1e6, abs(spectrum))
     axes[1][1].set_xlabel('wavelength (um)')
-    axes[1][1].set_ylabel(f"|E{conversions.number_to_letter(field_axis)}| (V/m)")
+    axes[1][1].set_ylabel(f"|{field}{conversions.number_to_letter(field_axis)}| ({units})")
     axes[1][1].set_title(f"Spectrum of {name_det}")
 
     plt.tight_layout()

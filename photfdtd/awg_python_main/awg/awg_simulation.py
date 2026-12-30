@@ -6,7 +6,7 @@ from tqdm import trange
 from photfdtd import Plot_AWG
 from photfdtd.awg_python_main.awg import AWG, Simulate, SimulationOptions, Spectrum, Analyse, Distribution, Waveguide
 import matplotlib.pyplot as plt
-from photfdtd.awg_python_main.awg.material.material import Material
+from photfdtd.awg_python_main.awg.material.Material import Material
 
 
 
@@ -32,7 +32,10 @@ class AWG_Simulation:
         self.L_taper = L_taper#波导taper长度
         self.W_taper = W_taper#波导taper宽度
         self.type = type#解复用DEMUX还是复用MUX
-        self.foldername = foldername#保存的文件名
+        if foldername is None:
+            from photfdtd._paths import new_output_dir
+            foldername = new_output_dir("awg")
+        self.foldername = foldername or "."
         self.axis = axis
         self.priority = priority#优先级
 
@@ -51,39 +54,35 @@ class AWG_Simulation:
         self.wo = self.w if self.W_taper in [0, None] else self.W_taper
         self.g = self.d - self.w if g is None else g  # 相邻阵列波导间距 gap
 
-        if isinstance(self.n_core, (int, float)):
-            self.n_core = self.n_core
-        else:
-            material_core = Material(self.n_core)
-            self.n_core = float(material_core.index(self.lambda_c*self.scale))  # λ单位是μm
-        self.refractive_index = self.n_core
+        # Keep the complete dispersion model in the optical simulation.
+        # Only the geometric preview uses values at the design wavelength.
+        materials = dict(clad=Material(n_clad), core=Material(n_core), subs=Material(n_subs))
+        center = self.lambda_c*self.scale
+        self.n_core = self.refractive_index = float(materials["core"].index(center))
+        self.n_clad = self.background_index = float(materials["clad"].index(center))
+        self.n_subs = float(materials["subs"].index(center))
+        slab = Waveguide(**materials, h=self.h*self.scale, t=self.h*self.scale)
+        ns = slab.index(center, 1)[0]
+        guide = Waveguide(**materials, h=self.h*self.scale, w=self.w*self.scale)
+        neff = guide.index(center, 1)[0]
+        halfstep = center*1e-5
+        slope = (guide.index(center+halfstep, 1)[0]-guide.index(center-halfstep, 1)[0])/(2*halfstep)
+        self.group_index = neff-center*slope
+        if self.group_index <= 0:
+            raise ValueError("The AWG spacing estimate requires a positive group index")
+        # FSR ≈ lambda_c * n_eff/(m*n_g), evaluated at fixed physical dl.
+        if m is None and (self.FSR is None or self.FSR <= 0):
+            raise ValueError("Specify either a positive FSR or diffraction order m")
+        self.m = round(self.lambda_c*neff/(self.FSR*self.group_index)) if m is None else m
+        if self.m <= 0:
+            raise ValueError("Diffraction order must be positive")
+        if self.FSR is None:
+            self.FSR = self.lambda_c*neff/(self.m*self.group_index)
+        self.delta_x = (self.m*self.L_FPR*self.channel_spacing*self.group_index/(ns*self.d*neff)
+                        if delta_x is None else delta_x)
 
-        if isinstance(self.n_clad, (int, float)):
-            self.n_clad = self.n_clad
-        else:
-            material_clad = Material(self.n_clad)
-            self.n_clad = float(material_clad.index(self.lambda_c*self.scale))  # λ单位是μm
-        self.background_index = self.n_clad
-        if isinstance(self.n_subs, (int, float)):
-            self.n_subs  = self.n_subs
-        else:
-            material_subs = Material(self.n_subs )
-            self.n_subs  = float(material_subs.index(self.lambda_c*self.scale))  # λ单位是μm
-
-
-        slab = Waveguide(clad=self.n_clad, core=self.n_core, subs=self.n_subs, h=self.h * self.scale, t=self.h *self.scale)
-        ns = slab.index(self.lambda_c * self.scale, 1)[0]
-        self.m = round(self.lambda_c / self.FSR) if m is None else m
-        self.delta_x = self.m * self.L_FPR * self.channel_spacing / (ns * self.d) if delta_x is None else delta_x
-
-
-
-
-        # 初始化AWG系统模型的参数
         self.model = AWG(
-            clad=self.n_clad,
-            core=self.n_core,
-            subs=self.n_subs,
+            **materials,
             lambda_c=self.lambda_c * self.scale,
             channel_spacing=self.channel_spacing *self.scale,
             Ni=self.Ni,
@@ -99,7 +98,7 @@ class AWG_Simulation:
             do=self.delta_x * self.scale,
             wi=self.wi * self.scale,
             wo=self.wo *self.scale,
-            L0=0,
+            L0=self.L_array*self.scale,
             type=self.type
         )
 
@@ -155,11 +154,14 @@ class AWG_Simulation:
         print(f"AWG结构图已保存至：{awg_plotter.foldername}")
 
     def plot_field_distributions(self):
-        distribution = Distribution(self.model, output_dir=self.foldername, style="default")
+        distribution = Distribution(self.model, output_dir=self.foldername, style="default", Options=self.options)
         distribution.plot_output_distribution()
         print(f"Field distribution plots saved in '{self.foldername}' directory.")
 
     def run_simulation(self, iteration, sweep_bandwidth=None):
+        """Sweep width is in um for compatibility. The SI constructor FSR is in m."""
+        if iteration < 1:
+            raise ValueError("Specify one or more physical devices to simulate")
         data = np.zeros((iteration, 8))
         all_channel_data = []
         # 确保输出文件夹存在
@@ -182,6 +184,7 @@ class AWG_Simulation:
                d=self.d * self.scale,
                m=self.m
              )
+            self.results = results
             measurements = Analyse(results, self.model.lambda_c, self.model.channel_spacing)
 
 
@@ -210,8 +213,8 @@ class AWG_Simulation:
            "通道间隔 [nm]",
            "3dB带宽 [nm]",
            "1dB带宽 [nm]",
-           "相邻通道串扰 [dB]",
-           "非相邻通道串扰 [dB]"
+           "相邻通道隔离度 [dB]",
+           "非相邻通道隔离度 [dB]"
          ]
         performance_table = {}
         for idx, key in enumerate(summary_keys):

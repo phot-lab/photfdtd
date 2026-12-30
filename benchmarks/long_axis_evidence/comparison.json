@@ -1,0 +1,16 @@
+{
+  "uniform": {
+    "max_cpu_gpu_complex_difference": 7.917883021975843e-15,
+    "far_plane_field_ratio_squared": 0.9999211840299086,
+    "measured_neff": 1.8828690920291167,
+    "continuous_tm0_neff": 1.8740881785087713,
+    "neff_absolute_error": 0.00878091352034538
+  },
+  "refined": {
+    "max_cpu_gpu_complex_difference": 1.2630342341582531e-14,
+    "far_plane_field_ratio_squared": 1.000061572643435,
+    "measured_neff": 1.8840108518614587,
+    "continuous_tm0_neff": 1.8740881785087713,
+    "neff_absolute_error": 0.009922673352687372
+  }
+}

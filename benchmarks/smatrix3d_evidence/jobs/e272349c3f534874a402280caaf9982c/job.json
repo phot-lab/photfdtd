@@ -1,0 +1,1 @@
+{"id":"e272349c3f534874a402280caaf9982c","name":"S · long","created":1798425458.6724508,"status":"completed","step":3500,"steps":3500,"elapsed_s":19.625,"min_available_mib":1582,"pause_count":0,"backend":"numpy","error":null,"estimated_mib":277,"initial_available_mib":1659,"memory_confirmed":false,"kind":"smatrix","ports":2}

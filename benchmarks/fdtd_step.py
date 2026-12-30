@@ -16,6 +16,41 @@ import sys
 from time import perf_counter
 
 
+def dedicated_mib(pid=None):
+    """Current WDDM dedicated GPU memory for one process, across adapters."""
+    if sys.platform != "win32":
+        return None
+    import ctypes as c
+
+    class Value(c.Structure):
+        _fields_ = [("status", c.c_ulong), ("value", c.c_int64)]
+
+    class Entry(c.Structure):
+        _fields_ = [("instance", c.c_wchar_p), ("data", Value)]
+
+    pdh = c.WinDLL("pdh")
+    q, counter = c.c_void_p(), c.c_void_p()
+    if pdh.PdhOpenQueryW(None, 0, c.byref(q)):
+        return None
+    try:
+        metric = r"\GPU Process Memory(*)\Dedicated Usage"
+        if pdh.PdhAddEnglishCounterW(q, metric, 0, c.byref(counter)) or pdh.PdhCollectQueryData(q):
+            return None
+        size, count = c.c_ulong(), c.c_ulong()
+        pdh.PdhGetFormattedCounterArrayW(counter, 0x400, c.byref(size), c.byref(count), None)
+        if not size.value:
+            return None
+        buf = c.create_string_buffer(size.value)
+        if pdh.PdhGetFormattedCounterArrayW(counter, 0x400, c.byref(size), c.byref(count), buf):
+            return None
+        entries = c.cast(buf, c.POINTER(Entry))[:count.value]
+        prefix = f"pid_{os.getpid() if pid is None else pid}_"
+        values = [r.data.value for r in entries if r.instance.startswith(prefix) and r.data.status in (0, 1)]
+        return sum(values) / 2**20 if values else None
+    finally:
+        pdh.PdhCloseQuery(q)
+
+
 def peak_rss():
     if sys.platform == "win32":
         import psutil

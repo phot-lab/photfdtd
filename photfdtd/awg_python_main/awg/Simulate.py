@@ -28,9 +28,9 @@ class Simulate:
     def __init__(self,model,lmbda,_input = 0,**kwargs):
 
         _in = kwargs.keys()
-        points = kwargs["Points"] if "Points" in _in else 250# 设置默认采样点数
+        points = kwargs.get("Points", kwargs.get("points", 250))# 设置默认采样点数
         Options = kwargs["Options"] if "Options" in _in else SimulationOptions()# 获取仿真选项，默认为 SimulationOptions() 类的实例
-        if Options.CustomInputField != []:# 如果自定义输入场存在，则使用自定义输入场；否则使用默认模式类型和点数
+        if np.size(Options.CustomInputField):# 如果自定义输入场存在，则使用自定义输入场；否则使用默认模式类型和点数
             F_iw = iw(model,lmbda,_input,Options.CustomInputField)
         else:
             F_iw = iw(model,lmbda,_input, ModeType = Options.ModeType, points = points)
@@ -39,7 +39,7 @@ class Simulate:
         # 计算阵列波导的场分布
         F_aw= aw(model,lmbda,F_fpr1, ModeType = Options.ModeType,
                 PhaseErrorVar = Options.PhaseErrorVariance, InsertionLoss = Options.InsertionLoss,
-                PropagationLoss = Options.PropagationLoss)
+                PropagationLoss=Options.PropagationLoss, PhaseErrors=kwargs.get("PhaseErrors"))
         # 计算第二阶段的场分布（通过 FPR2）
         F_fpr2 = fpr2(model,lmbda,F_aw, points = points)
         # 计算输出波导的T

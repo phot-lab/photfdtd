@@ -1,0 +1,1 @@
+{"id":"54bbcb7776e341c78a391f92dccfa7fd","name":"S · planar","created":1798425593.043478,"status":"completed","step":2300,"steps":2300,"elapsed_s":2.531,"min_available_mib":1107,"pause_count":0,"backend":"numpy","error":null,"estimated_mib":257,"initial_available_mib":1187,"memory_confirmed":false,"kind":"smatrix","ports":2}

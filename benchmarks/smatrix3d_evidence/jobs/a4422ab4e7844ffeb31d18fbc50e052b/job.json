@@ -1,0 +1,1 @@
+{"id":"a4422ab4e7844ffeb31d18fbc50e052b","name":"S · step","created":1798425444.1332898,"status":"completed","step":2300,"steps":2300,"elapsed_s":14.203,"min_available_mib":1366,"pause_count":0,"backend":"numpy","error":null,"estimated_mib":277,"initial_available_mib":1706,"memory_confirmed":false,"kind":"smatrix","ports":2}

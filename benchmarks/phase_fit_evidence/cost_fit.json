@@ -1,0 +1,52 @@
+{
+  "name": "Phase-fit pulse",
+  "dx_nm": 40,
+  "core": 2.35,
+  "width_nm": 400,
+  "carrier_nm": 1550,
+  "fit": true,
+  "backend": "numpy",
+  "shape": [
+    320,
+    48,
+    1
+  ],
+  "steps": 2200,
+  "updates": 33792000,
+  "setup_s": 0.0015180000336840749,
+  "run_s": 2.0971230000723153,
+  "available_estimate_mib": 223,
+  "fit_info": {
+    "wavelength_nm": 1550,
+    "min_index": 1.444,
+    "max_index": 2.35,
+    "min_fitted_index": 1.4414775534802515,
+    "max_fitted_index": 2.3370631863819864
+  },
+  "measurements": [
+    {
+      "wavelength_nm": 1503.5,
+      "neff": 1.8903621300260296,
+      "analytic": 1.892365878716159,
+      "error": 0.0020037486901294255,
+      "phase_residual_max_rad": 0.0007302244678191183,
+      "min_field": 58.15420365647297
+    },
+    {
+      "wavelength_nm": 1550,
+      "neff": 1.8718149556235302,
+      "analytic": 1.8740881785087713,
+      "error": 0.002273222885241122,
+      "phase_residual_max_rad": 0.0007941829890327767,
+      "min_field": 57.58922349735117
+    },
+    {
+      "wavelength_nm": 1596.5,
+      "neff": 1.853830830080891,
+      "analytic": 1.8562637429503355,
+      "error": 0.00243291286944447,
+      "phase_residual_max_rad": 0.0007590868911471205,
+      "min_field": 55.4754994019845
+    }
+  ]
+}

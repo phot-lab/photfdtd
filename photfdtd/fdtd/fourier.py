@@ -1,307 +1,159 @@
-# def pretty_freqs():
-#     ["KHz", "MHz", "GHz", "THz"]
-#     {:.2f}"\
-#                 .format(fft_bin_resolution)
-
-# In the electrical domain,
-
-# https://inst.eecs.berkeley.edu/~ee232/sp17/discussions/Discussion%207%20-%20Photonic%20circuit%20simulation.pptx
-
-# in the optical domain, the impedance would just be that of free space?
-import numpy as np
+"""Positive-frequency DFT of uniformly sampled time records."""
 from math import ceil
-from .backend import backend as bd
-from .detectors import LineDetector, BlockDetector, CurrentDetector
+import numpy as np
+from .constants import eps0, mu0
+from .detectors import BlockDetector, LineDetector, CurrentDetector
 from .sources import SoftArbitraryPointSource
 
 
-class FrequencyRoutines:
-    # originally called FrequencyDomain, renamed because 'fd' is already a namespace
+def _host(x):
+    if hasattr(x, "detach"):
+        return x.detach().cpu().numpy()
+    if isinstance(x, (list, tuple)):
+        return np.asarray([_host(item) for item in x])
+    return np.asarray(x)
 
-    # inputs:
-    # One of, or a list of:
-    # - a single plain array or numpy array of values (like the waveform_array input to SoftArb)
-    # only works with FFT(), not impedance.
-    # The length does not need to correspond to the simulation length (e.g. it can be shorter);
-    # The timestep is assumed to be the same, however.
-    #
-    # - a single plain detector, of any type,
-    #
-    #
-    # - a single SoftArbitraryPointSource object,
-    # works with impedance or 1-port s-param,
-    # - an array of SoftArbitraryPointSource
-    # for multi-port S-param,
-    # - the tuple (detector, current_detector) or [(detector, current_detector),...]
-    # (the impedance is then assumed to be that of free-space).
-    # FIXME:
-    # free-space impedance should also eventually
-    # depend on the permittivity and permeability of the detector cell
-    #
-    # converts it into the frequency domain.
-    # frequency in Hz, not angular frequency
+
+def _point(data, index):
+    if data.ndim <= 1:
+        return data
+    if index is None:
+        index = tuple(n // 2 for n in data.shape[1:])
+    elif np.isscalar(index):
+        index = (index,)
+    if len(index) != data.ndim-1:
+        raise ValueError("Specify one sample index per spatial dimension")
+    return data[(slice(None), *index)]
+
+
+class FrequencyRoutines:
+    """Unwindowed DFT. Padding refines bin spacing, not the resolution 1/(N dt)."""
 
     def __init__(self, grid, objs):
-        self.grid = grid
-        self.objs = objs
+        self.grid, self.objs = grid, objs
 
-    def compute_padding(self, input_data, dt, freq_window_tuple=None, fft_num_bins_in_window=None,
-                        fft_bin_freq_resolution=None):
-        '''
-        input_data must be a 1d array with the time history of one detector. the length of input_data
-        is expected to be the same as time_steps_passed.
+    @staticmethod
+    def _window(dt, pair):
+        if not np.isfinite(dt) or dt <= 0:
+            raise ValueError("A positive finite sample interval is required")
+        nyquist = .5 / dt
+        lo, hi = (0., nyquist) if pair is None else pair
+        if not 0 <= lo < hi <= nyquist * (1 + 1e-14):
+            raise ValueError("Expected 0 <= lower < upper <= Nyquist")
+        return lo, hi
 
-        Does not apply the padding to input_data,
-        since multiple vectors will probably need the same padding and it
-        seems to make more sense to do that in the caller.
+    def compute_padding(self, input_data, dt, freq_window_tuple=None,
+                        fft_num_bins_in_window=None, fft_bin_freq_resolution=None):
+        """Return padding and physical duration. Bin count is a minimum.
 
-        - fft_num_bins
-        - FFT bin resolution (optional) Hz.
-        '''
-
-        # This seems like magic - how could this be?
-
-        # the key is that indeed no extra information is being added;
-        # sinc interplolation
-
-        # https://dsp.stackexchange.com/questions/31783/mathematical-justification-for-zero-padding
-        # https://dsp.stackexchange.com/questions/741/why-should-i-zero-pad-a-signal-before-taking-the-fourier-transform
-        # https://dsp.stackexchange.com/questions/24410/zero-padding-of-fft/24426#24426
-
-        # Paraphrasing from the great explanation from
-        # https://www.bitweenie.com/listings/fft-zero-padding/
-        # there are two different frequency resolutions at play.
-        # The first one, a physical resolution,
-
-        # there are other ways to get a higher bin resolution without explicitly padding, too
-
-        input_length = input_data.shape[0]
-
-        if (freq_window_tuple == None):
-            self.begin_freq = 0
-            # from numpy fftfreq docs
-            self.end_freq = (input_length / 2.0) / (dt * input_length)  # off by one?
-        else:
-            self.begin_freq, self.end_freq = freq_window_tuple
-
-        end_time = input_length * dt
-
-        if (fft_num_bins_in_window == None and not fft_bin_freq_resolution == None):
-            fft_num_bins_in_window = ((self.begin_freq - self.end_freq) / fft_bin_freq_resolution)
-
-        elif (not (fft_num_bins_in_window or fft_bin_freq_resolution)):
-            # the window is the default, whole array (even if it's trimmed later)
-            fft_num_bins_in_window = input_data.shape[0]
-
-        # 根据tidy3d给的阈值
-        # if fft_num_bins_in_window > 2000:
-        #     fft_num_bins_in_window = 2000
-        # print(f"fft num bins = {fft_num_bins_in_window}")
-
-        waveform_frequency_resolution = 1.0 / end_time
-        fft_bin_resolution = (1.0 / dt) / (fft_num_bins_in_window)
-        print("Waveform data has an intrinsic resolution of: {:.2E} Hz" \
-              .format(waveform_frequency_resolution))
-        print("FFT bin: {:.2E} Hz" \
-              .format(fft_bin_resolution))
-
-        required_padding = ceil(fft_num_bins_in_window / ((self.end_freq - self.begin_freq) * dt)) - input_length
-
-        return required_padding, end_time
-
-        # assumes a uniform timestep. It might be useful to add a .times vector to the grid
-        # if the timestep is made variable at some point.
-        # on the other hand, doing a non-uniform FFT is probably non-trivial at this point anyway
-        # times = bd.linspace(0,end_time + (required_padding*dt),
-        #                                         (input_length+required_padding))
+        Off-grid endpoints are excluded. A window spanning M-1 frequency
+        intervals can contain only M-1 bins if neither endpoint is a bin.
+        """
+        lo, hi = self._window(dt, freq_window_tuple)
+        self.begin_freq, self.end_freq = lo, hi
+        n = len(input_data)
+        if not n:
+            raise ValueError("No time samples")
+        df = fft_bin_freq_resolution
+        if fft_num_bins_in_window is not None:
+            if df is not None:
+                raise ValueError("Request either a bin count or a spacing")
+            if int(fft_num_bins_in_window) != fft_num_bins_in_window or fft_num_bins_in_window < 2:
+                raise ValueError("At least two frequency bins required")
+            df = (hi-lo)/(fft_num_bins_in_window-1)
+        if df is not None and (not np.isfinite(df) or df <= 0):
+            raise ValueError("Frequency spacing must be finite and positive")
+        nfft = n if df is None else max(n, ceil((1/dt)/df))
+        if fft_num_bins_in_window is not None:
+            first = ceil(np.nextafter(lo, -np.inf)*dt*nfft)
+            last = int(np.nextafter(hi, np.inf)*dt*nfft)
+            if last-first+1 < fft_num_bins_in_window:
+                nfft = max(nfft, ceil(fft_num_bins_in_window/((hi-lo)*dt)))
+        if nfft > max(n, 2**23):
+            raise ValueError("Requested zero padding exceeds 2^23 samples")
+        return nfft-n, n*dt
 
     def compute_frequencies(self, length_with_padding, dt, freq_window_tuple=None):
-        '''
-        Outputs the
-        The indexes are for the real-frequency part of the span.
-        '''
-
-        spectrum_freqs = np.fft.fftfreq(length_with_padding, d=dt)
-
-
-        if (freq_window_tuple == None):
-            begin_freq_idx = 0
-            # end_freq_idx = ((length_with_padding/2)-1)
-            end_freq_idx = -1
-        else:
-            # closest frequencies
-            begin_freq_idx = np.abs(spectrum_freqs - self.begin_freq).argmin()
-            end_freq_idx = np.abs(spectrum_freqs - self.end_freq).argmin()
-        # print(self.begin_freq, self.end_freq)
-        # print(begin_freq_idx, end_freq_idx)
-        # print(spectrum_freqs.min(), spectrum_freqs.max())
-        return spectrum_freqs, begin_freq_idx, end_freq_idx
-
-    # UNTESTED
-    def S_parameters(waveform, node):
-        raise NotImplementedError
-        # outputs the S params for each frequency
-
-        # [1]Kurokawa K.
-        # Power Waves and the Scattering Matrix.
-        # IEEE Transactions on Microwave Theory and Techniques 1965
-        # ;13:194–202. https://doi.org/10.1109/TMTT.1965.1125964.
-
-        # Need to construct the matrix from Kurokawa "power wave" coefficients:
-        # a_1 =  #incident
-        # b_1 =  #reflected
-        # Wikipedia has a great section:
-        # https://en.wikipedia.org/wiki/Scattering_parameters
-
-        # inverse matrix?
-        #
-        # if(isinstance(self.objs, list)):
-        #
-        # elif(isinstance(self.objs,SoftArbitraryPointSource)):
-        # elif(isinstance(self.objs,tuple) and isinstance(self.objs[0],(BlockDetector,LineDetector))
-        #                                 and isinstance(self.objs[1],CurrentDetector)):
-        # else:
-        #     raise ValueError("Sorry, FFT can't yet interpret the argument given.")
-
-    def export_touchstone_s2p(self):
-        raise NotImplementedError
+        lo, hi = self._window(dt, freq_window_tuple)
+        freq = np.fft.rfftfreq(length_with_padding, d=dt)
+        first = freq.searchsorted(np.nextafter(lo, -np.inf))
+        last = freq.searchsorted(np.nextafter(hi, np.inf), side="right")
+        return freq, first, last
 
     def FFT(self, freq_window_tuple=None, fft_num_bins_in_window=None,
-            fft_bin_freq_resolution=None):
-        '''
-        FIXME: If is type BlockDetector or other similar output,
-        for now the fft of only one index is returned.
-        '''
-        # scaling factor here?
+            fft_bin_freq_resolution=None, *, component="Ex", index=None,
+            amplitude=False, offset_steps=None):
+        """Return Hz and complex DFT coefficients for a real trace.
 
-        if (self.grid.time_steps_passed == 0):
-            return [], []
-        # I now see how Multiple Dispatch might be effective at speeding things up
-        if (bd.is_array(self.objs)):
-            input_data = self.objs
-        elif (isinstance(self.objs, (LineDetector, BlockDetector))):
-            # FIXME:
-            input_data = self.objs.E[:][0][0][0]
-        elif (isinstance(self.objs, SoftArbitraryPointSource)):
-            # FIXME:
-            input_data = self.objs.source_voltage[:][0][0][0]
-        elif (isinstance(self.objs, CurrentDetector)):
-            # FIXME:
-            input_data = self.objs.I[:][0][0][0]
+        Detector samples are in SI, taken at the centre unless index is set.
+        H and current coefficients are rephased to the E time origin.
+        amplitude=True gives peak phasors (DC and Nyquist are not doubled).
+        """
+        obj = self.objs
+        offset = 0.
+        if isinstance(obj, (LineDetector, BlockDetector)):
+            if component not in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
+                raise ValueError("Choose an E or H component")
+            offset = .5 if component[0] == "H" else 0.
+            field = obj.real_H() if offset else obj.real_E()
+            data = _point(field[..., "xyz".index(component[1])], index)
+        elif isinstance(obj, SoftArbitraryPointSource):
+            data = _point(_host(obj.source_voltage), index) / np.sqrt(eps0)
+        elif isinstance(obj, CurrentDetector):
+            data = _point(_host(obj.I), index) / np.sqrt(mu0)
+            offset = .5
         else:
-            raise ValueError("Sorry, FFT can't yet interpret the argument given.")
-
-        input_data = bd.numpy(input_data)
-        required_padding, _ = self.compute_padding(input_data,
-                                                   self.grid.time_step,
-                                                   freq_window_tuple=freq_window_tuple,
-                                                   fft_num_bins_in_window=fft_num_bins_in_window,
-                                                   fft_bin_freq_resolution=fft_bin_freq_resolution)
-
-        # Padding makes spectrums more smoothier
-
-        # # 检查输入数据的维度
-        # if input_data.ndim == 1:
-        #     # 对 1D 数据进行填充
-        #     input_data = bd.cat([
-        #         input_data[:1].repeat(required_padding),  # 前填充
-        #         input_data,
-        #         input_data[-1:].repeat(required_padding)  # 后填充
-        #     ])
-        # else:
-        #     # 对高维数据使用 torch.nn.functional.pad
-        input_data = np.pad(input_data, (0, required_padding), "edge")
-
-        spectrum = np.fft.fft(input_data)
-        spectrum_freqs, begin_freq_idx, end_freq_idx = self.compute_frequencies(
-            input_data.shape[0], self.grid.time_step,
-            freq_window_tuple=freq_window_tuple)
-
-        return spectrum_freqs[begin_freq_idx:end_freq_idx], spectrum[begin_freq_idx:end_freq_idx]
+            data = _host(obj)
+        if data.ndim != 1 or not np.isrealobj(data):
+            raise ValueError("Select one real time trace")
+        dt = self.grid.time_step
+        pad, _ = self.compute_padding(data, dt, freq_window_tuple,
+                                      fft_num_bins_in_window, fft_bin_freq_resolution)
+        n = len(data)+pad
+        freq, a, b = self.compute_frequencies(n, dt, freq_window_tuple)
+        values = np.fft.rfft(data, n=n)
+        if amplitude:
+            values /= len(data)
+            values[1:None if n % 2 else -1] *= 2
+        if offset_steps is not None:
+            offset = float(offset_steps)
+        if offset:
+            values *= np.exp(-2j*np.pi*freq*dt*offset)
+        return freq[a:b], values[a:b]
 
     def impedance(self, freq_window_tuple=None, fft_num_bins_in_window=None,
                   fft_bin_freq_resolution=None):
-        '''
-        Takes a single "node", a current and voltage record. The form of:
-        SoftArbitraryPointSource or tuple.
-        '''
-        if (self.grid.time_steps_passed == 0):
-            return [], []
-
-        if (isinstance(self.objs, SoftArbitraryPointSource)):
-            voltage_array = np.array(self.objs.source_voltage)
-            current_array = np.array(self.objs.current_detector.I)  # FIXME: this definitely isn't right
-
-        elif (isinstance(self.objs, tuple) and isinstance(self.objs[0], (BlockDetector, LineDetector))
+        """Return Hz and V/I (ohm) for a z-directed point port."""
+        if isinstance(self.objs, SoftArbitraryPointSource):
+            source, probe = self.objs, self.objs.current_detector
+            factor = 1.
+            count = len(source.source_voltage)
+        elif (isinstance(self.objs, tuple) and len(self.objs) == 2
+              and isinstance(self.objs[0], (LineDetector, BlockDetector))
               and isinstance(self.objs[1], CurrentDetector)):
-            # FIXME:
-            voltage_array = np.array(self.objs[0].E)[:][0, 0, 0]
-            current_array = np.array(self.objs[1].I)
+            source, probe = self.objs
+            factor = self.grid.grid_spacing_z
+            count = len(source.real_E())
         else:
-            raise ValueError("Sorry, FFT can't yet interpret the argument given.")
+            raise ValueError("Expected a soft source or (field, current) detector pair")
+        if len(probe.I) != count:
+            raise ValueError("Mismatched voltage and current recordings")
+        args = freq_window_tuple, fft_num_bins_in_window, fft_bin_freq_resolution
+        freq, volts = FrequencyRoutines(self.grid, source).FFT(*args, component="Ez")
+        _, amps = FrequencyRoutines(self.grid, probe).FFT(*args)
+        valid = np.abs(amps) > 1e-12*np.max(np.abs(amps), initial=0.)
+        return freq, np.divide(volts*factor, amps, out=np.full_like(volts, np.nan), where=valid)
 
-        required_padding, _ = self.compute_padding(voltage_array,
-                                                   self.grid.time_step,
-                                                   freq_window_tuple=freq_window_tuple,
-                                                   fft_num_bins_in_window=fft_num_bins_in_window,
-                                                   fft_bin_freq_resolution=fft_bin_freq_resolution)
-
-        voltage_array = np.reshape(voltage_array, self.grid.time_steps_passed)  # flatten
-        current_array = np.reshape(current_array, self.grid.time_steps_passed)
-
-        voltage_array = np.pad(voltage_array, (0, required_padding), 'edge')
-        current_array = np.pad(current_array, (0, required_padding), 'edge')
-
-        voltage_spectrum = np.fft(voltage_array)
-        current_spectrum = np.fft(current_array)
-
-        impedance_spectrum = np.divide(voltage_spectrum, current_spectrum, out=
-        np.zeros_like(voltage_spectrum), where=current_spectrum != 0)
-
-        spectrum_freqs, begin_freq_idx, end_freq_idx = self.compute_frequencies(
-            voltage_array.shape[0], self.grid.time_step,
-            freq_window_tuple=freq_window_tuple)
-
-        return spectrum_freqs[begin_freq_idx:end_freq_idx], impedance_spectrum[begin_freq_idx:end_freq_idx]
-
-        #
-        # voltages = bd.pad(voltages, (0, required_length), 'edge')
-        # currents = bd.pad(currents, (0, required_length), 'edge')
-        #
-        # voltage_spectrum = bd.fft(voltages)
-        # current_spectrum = bd.fft(currents)
-        #
-        # spectrum_freqs, begin_freq_idx, end_freq_idx = \
-        #                         compute_frequencies(length_with_padding, dt, freq_window_tuple=None)
-        #
-        # spectrum_freqs[begin_freq:end_freq]
-
-    def plot_impedance(self, freq_window_tuple=None, fft_num_bins_in_window=None,
-                       fft_bin_freq_resolution=None):
-        '''
-        Frequencies are in Hz.
-        '''
-
-        plt.plot(times_padded, voltages)
-
-        plt.plot(times_padded, currents)
-        # plt.plot(, abs(voltage_spectrum[begin_freq:end_freq]), label="volt")
-        plt.plot(spectrum_freqs[begin_freq:end_freq], abs(current_spectrum[begin_freq:end_freq]), label="curr")
-
-        plt.figure()
-        #
-        # Z0 = scipy.constants.physical_constants['characteristic impedance of vacuum'][0]
-
-        impedance_spectrum = abs(voltage_spectrum / current_spectrum)
-
-        plt.plot(spectrum_freqs[begin_freq:end_freq], impedance_spectrum[begin_freq:end_freq])
-        # plt.plot(spectrum_freqs[begin_freq:end_freq],impedance_spectrum[begin_freq:end_freq])
-        plt.savefig('/tmp/impedance_spectrum.svg')
-        # # plt.plot(spectrum_freqs,(voltage_spectrum/current_spectrum))
-        # plt.plot(spectrum_freqs[begin_freq:end_freq],(voltage_spectrum[begin_freq:end_freq]/current_spectrum[begin_freq:end_freq]).real)
-        # plt.plot(spectrum_freqs[begin_freq:end_freq],(voltage_spectrum[begin_freq:end_freq]/current_spectrum[begin_freq:end_freq]).imag)
-
+    def plot_impedance(self, *args, **kwargs):
+        from matplotlib import pyplot as plt
+        f, z = self.impedance(*args, **kwargs)
+        plt.plot(f, abs(z))
+        plt.xlabel("Frequency (Hz)")
+        plt.ylabel("|Z| (ohm)")
         plt.show()
-        # power_spectrum = -1.0*((voltage_spectrum[begin_freq:end_freq]*bd.conj(current_spectrum[begin_freq:end_freq])).real)
-        # power_spectrum /= bd.linalg.norm(power_spectrum)
-        # plt.plot(spectrum_freqs[begin_freq:end_freq],power_spectrum)
+
+    def S_parameters(self, *args, **kwargs):
+        raise NotImplementedError("Requires calibrated incident and outgoing waves")
+
+    def export_touchstone_s2p(self):
+        raise NotImplementedError("Requires calibrated S parameters")

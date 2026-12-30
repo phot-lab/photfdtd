@@ -4,9 +4,14 @@ import math
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy as sc
-from scipy.optimize import root
+from scipy.integrate import trapezoid
+from scipy.optimize import brentq
+from scipy.special import hankel2
+from scipy.constants import physical_constants
+
+_Z0 = physical_constants["characteristic impedance of vacuum"][0]
 import cmath
-sys.path.append(os.path.abspath(os.path.join('..')))
+
 
 
 
@@ -26,11 +31,14 @@ def rect(x):
     """
     Return a rectangle function.
     """
-    return step(-x+1/2)*step(x+1/2) #（-1/2，1/2）是1，其他为0
+    # Symmetric evaluation for points that differ from an endpoint by
+    # roundoff in a centred linspace.
+    return np.asarray(np.abs(x) <= .5 + 8*np.finfo(float).eps, dtype=float)
 ### length of float and integer are not defined ###
 
 def sinc(x):
-    return min(1,np.sin(x)/(x*np.pi))
+    """Normalized sinc sin(pi*x)/(pi*x), with the removable singularity filled."""
+    return np.sinc(x)
 
 def fpower(x,Ex,Hy = [],Ey = [],Hx = []):
     """
@@ -50,37 +58,23 @@ def fpower(x,Ex,Hy = [],Ey = [],Hx = []):
     """
     if (len(Ey) != 0) and (len(Hx) != 0): # 如果提供了 Ey 和 Hx，使用完整的 Poynting 矢量计算功率
         Sz = 1/2 * np.real(Ex*np.conj(Hy)-Ey*np.conj(Hx))# Poynting 矢量的 z 分量
-        return np.trapz(Sz,x) # 对空间进行积分，得到总功率
+        return trapezoid(Sz,x) # 对空间进行积分，得到总功率
     elif len(Hy) != 0:
-        Sz = np.real(Ex*np.conj(Hy))
-        return np.trapz(Sz,x)
+        Sz = .5*np.real(Ex*np.conj(Hy))
+        return trapezoid(Sz,x)
     else:
-        return np.trapz(np.abs(Ex)**2,x)
+        return trapezoid(np.abs(Ex)**2,x)
 
-def pnorm(x,Ex,Hy = [],Ey = [],Hx = []):
-    """
-    Normalizes field to unit power/intensity.对电场和磁场进行归一化处理，使得它们的总功率或强度等于单位值。
-    """
-    if (len(Ey) != 0) and (len(Hx) != 0):
-
-        P = fpower(x,Ex,Hy,Ey,Hx)
-        Exnorm = Ex/np.sqrt(P)
-        Hynorm = Hy/np.sqrt(P)
-        Eynorm = Ey/np.sqrt(P)
-        Hxnorm = Hx/np.sqrt(P)
-        return Exnorm,Hynorm,Eynorm,Hxnorm
-
-    elif len(Hy) != 0:
-
-        P = fpower(x,Ex,Hy)
-        Exnorm = Ex/np.sqrt(P)
-        Hynorm = Hy/np.sqrt(P)
-        return Exnorm,Hynorm
-
-    else:
-
-        P = fpower(x,Ex)
-        return Ex/np.sqrt(P)
+def pnorm(x, Ex, Hy=(), Ey=(), Hx=()):
+    """Normalize a scalar amplitude or transverse phasor pair to unit power."""
+    if bool(len(Ey)) != bool(len(Hx)) or (len(Ey) and not len(Hy)):
+        raise ValueError("For vector normalization provide Ex, Hy, Ey and Hx")
+    fields = (Ex, Hy, Ey, Hx) if len(Ey) else (Ex, Hy) if len(Hy) else (Ex,)
+    power = fpower(x, *fields)
+    if power <= 0 or not np.isfinite(power):
+        raise ValueError("Expected a field with finite positive power")
+    values = tuple(np.asarray(a)/np.sqrt(power) for a in fields)
+    return values[0] if len(values) == 1 else values
 
 
 def mat_prod(a, ma1,ma2):
@@ -107,6 +101,17 @@ def list_to_array(lst,dtype = complex):
     for i,j in enumerate(lst):
         new_list[i] += j
     return new_list
+
+
+def _real_index(material, wavelength):
+    if callable(material):
+        material = material(wavelength)
+    elif hasattr(material, "index") and not isinstance(material, (tuple, list)):
+        material = material.index(wavelength)
+    n = np.asarray(material).item()
+    if not np.isfinite(n) or np.imag(n) != 0 or np.real(n) <= 0:
+        raise ValueError("Scalar AWG modes require real positive refractive indices")
+    return float(np.real(n))
 
 
 def slabindex(lmbda0,t,na,nc,ns,**kwargs):
@@ -149,40 +154,37 @@ def slabindex(lmbda0,t,na,nc,ns,**kwargs):
         kwargs["Polarisation"] = "TE"
 
 
-    if (type(na) == types.FunctionType) or (str(type(na)) == "<class 'material.Material.Material'>"):# 如果折射率是一个函数或材料类实例，调用其计算折射率
-        na = na(lmbda0)
-    if (type(nc) == types.FunctionType) or (str(type(nc)) == "<class 'material.Material.Material'>"):
-        nc = nc(lmbda0)
-    if (type(ns) == types.FunctionType) or (str(type(ns)) == "<class 'material.Material.Material'>"):
-        ns = ns(lmbda0)
+    na, nc, ns = (_real_index(m, lmbda0) for m in (na, nc, ns))
 
-    a0 = max(np.arcsin(ns/nc),np.arcsin(na/nc))# 计算a0值，即包层与芯层折射率的比值的反正弦值
-    if np.imag(a0) != 0:# 如果a0的虚部不为0，说明计算结果不合法，直接返回空列表
-        return neff
+    # At each branch h*t = atan(p/h) + atan(q/h) + m*pi is monotone
+    # in neff. TM uses the dielectric-weighted normal derivative.
+    pol = kwargs["Polarisation"].upper()
+    if pol not in ("TE", "TM") or lmbda0 <= 0 or t < 0:
+        raise ValueError("Require TE or TM, positive wavelength and nonnegative thickness")
+    low = max(na, ns)
+    if nc <= low or not t:
+        return []
+    k = 2*np.pi/lmbda0
+    def phase(index):
+        h = math.sqrt(max(0., nc**2-index**2))
+        value = k*t*h
+        for clad in (ns, na):
+            decay = math.sqrt(max(0., index**2-clad**2))
+            if pol == "TM":
+                decay *= (nc/clad)**2
+            value -= math.atan2(decay, h)
+        return value
 
-    if kwargs["Polarisation"].upper() == "TE": # 根据偏振类型计算TE或TM模式的有效折射率
-        B1 = lambda a : np.sqrt(((ns/nc)**2 - np.sin(a)**2)+0j)# 对于TE模式，定义B1和B2等参数函数
-        r1 = lambda a : (np.cos(a)-B1(a))/(np.cos(a)+B1(a))
-
-        B2 = lambda a : np.sqrt(((na/nc)**2 - np.sin(a)**2)+0j)
-    else:# 对于TM模式，定义B1和B2等参数函数
-        B1 = lambda a : (nc/ns)**2*np.sqrt(((ns/nc)**2 - np.sin(a)**2)+0j)
-        r1 = lambda a : (np.cos(a)-B1(a))/(np.cos(a)+B1(a))
-
-        B2 = lambda a : (nc/na)**2*np.sqrt(((na/nc)**2 - np.sin(a)**2)+0j)
-    # 定义r2和phi相关的函数
-    r2 = lambda a : (np.cos(a)-B2(a))/(np.cos(a)+B2(a))
-
-    phi1 = lambda a : np.angle(r1(a))
-    phi2 = lambda a : np.angle(r2(a))
-    # 计算有效折射率M，采用数学方法来求解
-    M = math.floor((4*np.pi*t*nc/lmbda0*np.cos(a0)+phi1(a0) + phi2(a0))/(2*np.pi))
-
-    for m in range(min(kwargs["Modes"],M+1)): # 遍历并计算每一个模式的有效折射率
-        a = root(lambda a : 4*np.pi*t*nc/lmbda0*np.cos(a)+phi1(a)+phi2(a)-2*(m)*np.pi,1) # 使用牛顿求解法来求解每个模式的有效折射率
-        neff.append((np.sin(a.x)*nc)[0])# 将计算的有效折射率添加到结果列表中
-    return neff# 返回所有计算得到的有效折射率
-
+    nmax = min(kwargs["Modes"], math.ceil(phase(low)/np.pi))
+    for m in range(int(nmax)):
+        def residual(beta):
+            return phase(beta)-m*np.pi
+        n = brentq(residual, low, nc, xtol=1e-14)
+        if low < n < nc:
+            if abs(residual(n)) > 1e-7:
+                raise ArithmeticError("Slab mode is too close to cutoff for reliable evaluation")
+            neff.append(n)
+    return neff
 
 
 def slabmode(lmbda0,t,na,nc,ns,**kwargs):
@@ -222,7 +224,7 @@ def slabmode(lmbda0,t,na,nc,ns,**kwargs):
     NOTE: it is possible to provide a function of the form n = lambda lambda0: func(lambda0) for
     the refractive index which will be called using lambda0."""
 
-    n0 = 120*np.pi
+    n0 = _Z0
 
     _in = kwargs
     if "y" not in _in.keys():
@@ -238,77 +240,43 @@ def slabmode(lmbda0,t,na,nc,ns,**kwargs):
     if "points" not in _in.keys():
         _in["points"] = 100
     # 如果折射率是函数类型，则计算折射率
-    if (type(na) == types.FunctionType) or (str(type(na)) == "<class 'material.Material.Material'>"):
-        na = na(lmbda0)
-    if (type(nc) == types.FunctionType) or (str(type(nc)) == "<class 'material.Material.Material'>"):
-        nc = nc(lmbda0)
-    if (type(ns) == types.FunctionType) or (str(type(ns)) == "<class 'material.Material.Material'>"):
-        ns = ns(lmbda0)
+    na, nc, ns = (_real_index(m, lmbda0) for m in (na, nc, ns))
     # 如果没有提供y坐标，则自动生成坐标
-    if "y" not in _in or _in["y"] is None:
-       _in["y"] = np.linspace(_in["Range"][0], _in["Range"][1], _in["points"])
-    else:
-        y = _in["y"]
-
-
-    i1 = []# y < -t/2 区域
-    i2 = []# -t/2 <= y <= t/2 区域
-    i3 = []# y > t/2 区域
-    for i,e in enumerate(y):
-        if e < -t/2:
-            i1.append(i)
-        elif e <= t/2 and y[i] >= -t/2:
-            i2.append(i)
-        else:
-            i3.append(i)
-    # 计算有效折射率
-    neff = slabindex(lmbda0,t,ns,nc,na,Modes = _in["Modes"],Polarisation = _in["Polarisation"])
+    y = np.asarray(_in["y"] if np.size(_in["y"]) and _in["y"] is not None else
+                   np.linspace(*_in["Range"], _in["points"]), dtype=float)
+    te = _in["Polarisation"].upper() == "TE"
+    neff = slabindex(lmbda0, t, na, nc, ns, Modes=_in["Modes"], Polarisation=_in["Polarisation"])
     E = np.zeros((len(y), len(neff), 3), dtype=complex)
-    H = np.zeros((len(y), len(neff), 3), dtype=complex)
-    k0 = 2*np.pi/lmbda0# 真空波数
-    for m in range(len(neff)):# 计算各层波数
-        p = k0*np.sqrt(neff[m]**2 - ns**2)
-        k = k0*np.sqrt(nc**2 - neff[m]**2)
-        q = k0*np.sqrt(neff[m]**2 - na**2)
+    H = np.zeros_like(E)
+    k0 = 2*np.pi/lmbda0
+    # Both interfaces use the inner sample convention. A translated
+    # coordinate may land a few ulps to either side of the exact edge.
+    tol = 16*np.finfo(float).eps*max(abs(y).max(), t)
+    left, right = y < -t/2-tol, y > t/2+tol
+    eps = np.where(left, ns, np.where(right, na, nc))**2
+    for m, index in enumerate(neff):
+        p = k0*np.sqrt(index**2 - ns**2)
+        h = k0*np.sqrt(nc**2 - index**2)
+        q = k0*np.sqrt(index**2 - na**2)
+        phi = np.arctan2(p if te else (nc/ns)**2*p, h)
+        arg = h*(y+t/2) - phi
+        value = np.cos(arg)
+        derivative = -h*np.sin(arg)
+        value[left] = np.cos(phi)*np.exp(p*(y[left]+t/2))
+        value[right] = np.cos(h*t-phi)*np.exp(-q*(y[right]-t/2))
+        derivative[left] = p*value[left]
+        derivative[right] = -q*value[right]
+        # exp(+i omega t - i beta z)
+        if te:
+            E[:, m, 0] = value
+            H[:, m, 1] = index*value/_Z0
+            H[:, m, 2] = -1j*derivative/(k0*_Z0)
+        else:
+            H[:, m, 0] = -value/_Z0
+            E[:, m, 1] = index*value/eps
+            E[:, m, 2] = -1j*derivative/(k0*eps)
+    return E, H, y, neff
 
-        if _in["Polarisation"].upper() == "TE":
-
-            f = 0.5*np.arctan2(k*(p - q),(k**2 + p*q)) # 极化角度
-
-            C = np.sqrt(n0/neff[m]/(t + 1/p + 1/q))# 归一化常数
-            # 各区域的电场分量
-            Em1 = np.cos(k*t/2 + f)*np.exp(p*(t/2 + y[i1]))
-            Em2 = np.cos(k*y[i2] - f)
-            Em3 = np.cos(k*t/2 - f)*np.exp(q*(t/2 - y[i3]))
-            Em = np.concatenate((Em1,Em2,Em3))*C
-
-
-            H[:,m,1] = neff[m]/n0*Em
-            H[:,m,2] = 1j/(k0*n0)*np.concatenate((np.zeros(1),np.diff(Em)))
-            E[:,m,0] = Em
-        else:# 对于TM模式
-            n = np.ones(len(y))
-            n[i1] = ns
-            n[i2] = nc
-            n[i3] = na
-
-            f = 0.5*np.arctan2((k/nc**2)*(p/ns**2 - q/na**2),((k/nc**2)**2 + p/ns**2*q/na**2))
-            p2 = neff[m]**2/nc**2 + neff[m]**2/ns**2 - 1
-            q2 = neff[m]**2/nc**2 + neff[m]**2/na**2 - 1
-
-
-            C = -np.sqrt(nc**2/n0/neff[m]/(t+1/(p*p2) + 1/(q*q2)))
-            Hm1 = np.cos(k*t/2 + f)*np.exp(p*(t/2 + y[i1]))
-            Hm2 = np.cos(k*y[i2] - f)
-            Hm3 = np.cos(k*t/2 - f)*np.exp(q*(t/2 - y[i3]))
-            Hm = np.concatenate((Hm1,Hm2,Hm3))*C
-
-            E[:,m,1] = -neff[m]*n0/n**2*Hm
-            E[:,m,2] = -1j*n0/(k0*nc**2)*np.concatenate((np.zeros(1),np.diff(Hm)))
-            H[:,m,0] = Hm
-
-
-    return E,H,y,neff
 
 def wgindex(lmbda0,w,h,t,na,nc,ns,**kwargs):
     """Effective index method for guided modes in arbitrary waveguide有效折射率方法用于任意波导中的导模
@@ -362,12 +330,7 @@ def wgindex(lmbda0,w,h,t,na,nc,ns,**kwargs):
         _in["Polarisation"] = "TE"
 
 
-    if (type(na) == types.FunctionType) or (str(type(na)) == "<class 'material.Material.Material'>"):# 如果折射率是一个函数或材料类实例，则调用该函数获取实际的折射率
-        na = na(lmbda0)
-    if (type(nc) == types.FunctionType) or (str(type(nc)) == "<class 'material.Material.Material'>"):
-        nc = nc(lmbda0)
-    if (type(ns) == types.FunctionType) or (str(type(ns)) == "<class 'material.Material.Material'>"):
-        ns = ns(lmbda0)
+    na, nc, ns = (_real_index(m, lmbda0) for m in (na, nc, ns))
 
 
 
@@ -382,8 +345,8 @@ def wgindex(lmbda0,w,h,t,na,nc,ns,**kwargs):
     else:
         neff_II = na #如果t小于0，则第二部分的折射率为na（上包层折射率）
     # 如果 neff_II 是一个 float，转换成列表
-    if isinstance(neff_II, float):
-        neff_II = [neff_II]
+    if np.isscalar(neff_II):
+        neff_II = [neff_II]*len(neff_I)
 
     neff = [] #存储最终结果的列表
 
@@ -396,7 +359,8 @@ def wgindex(lmbda0,w,h,t,na,nc,ns,**kwargs):
         for m in range(min(len(neff_I),len(neff_II))):
             n = slabindex(lmbda0,w,neff_II[m],neff_I[m],neff_II[m],Modes = _in["Modes"],Polarisation = "TE")
             neff.extend(i for i in n if i > max(ns,na))
-    return neff# 返回有效折射率（单模或多模）
+    neff.sort(reverse=True)
+    return neff[:int(_in["Modes"])] if np.isfinite(_in["Modes"]) else neff
 
 
 def wgmode(lmbda0,w,h,t,na,nc,ns,**kwargs):
@@ -458,12 +422,7 @@ def wgmode(lmbda0,w,h,t,na,nc,ns,**kwargs):
     Points = kwargs["Points"] if "Points" in _in else 100
     x = kwargs["x"] if "x" in _in else np.linspace(Xrange[0],Xrange[1],Points)
     # 如果折射率是函数类型，则调用它以获取具体的折射率值
-    if (type(na) == types.FunctionType) or (str(type(na)) == "<class 'material.Material.Material'>"):
-        na = na(lmbda0)
-    if (type(nc) == types.FunctionType) or (str(type(nc)) == "<class 'material.Material.Material'>"):
-        nc = nc(lmbda0)
-    if (type(ns) == types.FunctionType) or (str(type(ns)) == "<class 'material.Material.Material'>"):
-        ns = ns(lmbda0)
+    na, nc, ns = (_real_index(m, lmbda0) for m in (na, nc, ns))
 
 
     ni1 = np.zeros(len(x),dtype =complex)# 初始化折射率数组
@@ -488,7 +447,7 @@ def wgmode(lmbda0,w,h,t,na,nc,ns,**kwargs):
         Hy = -Hk[:,0,0]/f
         Hz = -Hk[:,0,2]/f
         # 返回电场和磁场
-        E = (Ex,ni1,ni1)
+        E = (Ex, ni1, Ek[:,0,2]/f)
         H = (ni1,Hy,Hz)
 
     else:# TM模式
@@ -508,7 +467,7 @@ def wgmode(lmbda0,w,h,t,na,nc,ns,**kwargs):
         Hx = -Hk[:,0,1]
 
         E = (ni1,Ey,Ez)
-        H = (Hx,ni1,ni1)
+        H = (Hx, ni1, -Hk[:,0,2])
 
 
 
@@ -537,25 +496,25 @@ def diffract(lmbda,ns,ui,xi,xf,zf, method = "rs"):
 
     NOTE: uses retarded phase convention: exp(-1j*k*z)该函数使用延迟相位约定：exp(-1j*k*z)
     """
-    if (len(zf) == 1) or (type(zf) == int) or (type(zf) == float):# 如果 zf 是单值，将其扩展为与 xf 长度一致的数组
-        zf = zf*np.ones(len(xf))
-    elif len(zf) != len(xf):# 检查 zf 和 xf 的长度
-        raise ValueError('Coordinate vectors x and z must be the same length.')
-    k = 2*np.pi*ns/lmbda # 计算波数 k
-
-    uf = np.zeros(len(xf), dtype = complex) # 初始化输出场 uf
-
-    for i in range(len(xf)): # 遍历输出平面的每个坐标 xf[i]
-        r = np.sqrt((xf[i]-xi)**2+zf[i]**2)# 计算从 xi 到 xf[i] 的距离 r
-
-        if method == "rs":# 根据方法计算输出场，# 瑞利-索末菲尔德积分
-            uf[i] = np.sqrt(zf[i]/(2*np.pi))*np.trapz(ui*(1j*k+1/r)*np.exp(-1j*k*r)/r**2,xi)
-        elif method == "fr": # 菲涅耳近似
-            uf[i] = np.sqrt(1j/lmbda/zf[i])*np.exp(-1j*k*zf[i])*np.trapz(ui*np.exp(-1j*k/2/zf[i]*(xi-xf[i])**2),xi)
-
-
-
-    return uf,xf# 返回计算的输出场 uf 和对应坐标 xf
+    xi, ui = np.asarray(xi, float), np.asarray(ui, complex)
+    xf = np.atleast_1d(np.asarray(xf, float))
+    zf = np.broadcast_to(np.asarray(zf, float), xf.shape)
+    if (xf.ndim != 1 or xi.ndim != 1 or xi.size < 2 or xi.shape != ui.shape or
+            np.any(np.diff(xi) <= 0) or np.any(zf <= 0) or lmbda <= 0 or method not in ("rs", "fr")):
+        raise ValueError("Require increasing xi, positive z and wavelength, and method rs or fr")
+    ns = _real_index(ns, lmbda)
+    k = 2*np.pi*ns/lmbda
+    uf = np.empty(xf.size, dtype=complex)
+    for i, (x, z) in enumerate(zip(xf, zf)):
+        if method == "rs":
+            # Normal derivative of the outgoing 2D Green function. A line
+            # integral requires the Hankel kernel, not the 3D point kernel.
+            r = np.hypot(xi-x, z)
+            kernel = -.5j*k*z/r*hankel2(1, k*r)
+        else:
+            kernel = np.sqrt(1j*ns/(lmbda*z))*np.exp(-1j*k*(z + (xi-x)**2/(2*z)))
+        uf[i] = trapezoid(ui*kernel, xi)
+    return uf, xf
 
 
 def overlap(x,u,v,hu = None,hv = None):
@@ -575,29 +534,20 @@ def overlap(x,u,v,hu = None,hv = None):
      OUTPUT:
        t - Power coupling efficiency功率耦合效率
     """
-    if hu is None and hv is None:# 如果没有提供磁场分量，则仅计算电场的重叠积分
-        uu = np.trapz(np.conj(u)*u,x)# 计算 u 的功率归一化项
-        vv = np.trapz(np.conj(v)*v,x)# 计算 v 的功率归一化项
-        uv = np.trapz(np.conj(u)*v,x) # 计算 u 与 v 的重叠积分
+    if (hu is None) != (hv is None):
+        raise ValueError("Supply either both magnetic fields or neither")
+    if hu is None:
+        hu, hv = u, v
+    uu = trapezoid(u*np.conj(hu), x)
+    vv = trapezoid(v*np.conj(hv), x)
+    uv = trapezoid(u*np.conj(hv), x)
+    vu = trapezoid(v*np.conj(hu), x)
+    if min(uu.real, vv.real) <= 0 or not np.isfinite([uu,vv,uv,vu]).all():
+        raise ValueError("Fields must have positive finite power")
+    return abs((uv*vu/uu).real / vv.real)
 
 
-        return abs(uv)/abs(vv)# 归一化得到功率耦合效率
-    else: # 如果缺少某个磁场分量，则用全零复数数组填充
-        if hu is None:
-            hu = np.zeros(len(hv),dtype = complex)
-        if hv is None:
-            hv = np.zeros(len(hu),dtype = complex)
-        # 计算带有磁场分量的重叠积分
-        uu = np.trapz(u[:]*np.conj(hu[:]),x);# 入射场的能量
-        vv = np.trapz(v*np.conj(hv),x);# 输出场的能量
-        uv = np.trapz(u[:]*np.conj(hv),x);# u 和 hv 之间的重叠积分
-        vu = np.trapz(v*np.conj(hu[:]),x);# v 和 hu 之间的重叠积分
-
-
-        return abs(np.real(uv*vu/vv)/np.real(uu))# 计算带磁场的功率耦合效率，并取其实部
-
-
-def gmode(lmbda,W,H,nclad,ncore,**kwargs): # Always produce fake TE mode默认TE模式
+def gmode(lmbda,W,H,nclad,ncore,**kwargs):  # Empirical scalar Gaussian envelope
     _in = kwargs.keys()
     # 如果传入了 x，则使用传入的 x，否则使用默认生成的空数组
     x = kwargs["x"] if "x" in _in else []
@@ -629,7 +579,7 @@ def gmode(lmbda,W,H,nclad,ncore,**kwargs): # Always produce fake TE mode默认TE
 
 
     Hx = np.zeros_like(x, dtype=complex)  # TE mode: Hx = 0
-    Hy =n/(120*np.pi)* (2 / (np.pi * h**2))**(1 / 4) * np.exp(-(x-x0)**2 / h**2) + 0j  # TE mode: Hy is non-zero       ray
+    Hy = n/_Z0 * Ex
     Hz = np.zeros_like(x, dtype=complex)  # TE mode: Hz = 0
 
     # # Combine electric and magnetic field components into tuples

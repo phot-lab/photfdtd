@@ -1,6 +1,7 @@
 from .core import *
 from .plotfield import plotfield
-from .simulate import Simulate
+from .Simulate import Simulate
+from .simulation_options import SimulationOptions
 import matplotlib.pyplot as plt
 import matplotlib
 import os
@@ -37,33 +38,29 @@ class Distribution:
 
         # 计算波长列表
         self.wavelengths = self.compute_wavelengths()
-        self.simulate_wavelengths()
         # 确保输出文件夹存在
         if not os.path.exists(self.output_dir):
             os.makedirs(self.output_dir)
+        self.simulate_wavelengths()
 
     def compute_wavelengths(self):
         """
         计算信道的波长列表，中心波长对称分布。
         """
-        if self.No > self.Ni:
-           half_N = self.No // 2
-           N_range = self.No  # 取较大的 No 作为 range
-        else:
-           half_N = self.Ni // 2
-           N_range = self.Ni  # 取较大的 Ni 作为 range
+        count = self.Ni if self.type == "MUX" else self.No
         if self.style == "same":
-           # 如果 style 为 "same"，生成与 self.lambda_c 相同的波长列表
-            return [self.lambda_c] * half_N*2
-
-        else: # 如果 style 为 "default",生成一列不同波长列表
-            return [self.lambda_c + (i - half_N) * self.channel_spacing for i in range(1,N_range+1)]
-
-
+            return [self.lambda_c]*count
+        return [self.lambda_c+(i-(count-1)/2)*self.channel_spacing for i in range(count)]
 
     def simulate_wavelengths(self):
-        """对所有波长进行仿真并存储输出场。"""
-        print("wavelegths:",self.compute_wavelengths())
+        """One phase error per physical arm, shared across the sweep."""
+        opts = dict(self.kwargs)
+        if "Points" not in opts:
+            opts["Points"] = opts.pop("points", 250)
+        if opts.get("PhaseErrors") is None:
+            settings = opts.get("Options") or SimulationOptions()
+            opts["PhaseErrors"] = np.random.normal(0, np.sqrt(settings.PhaseErrorVariance), self.model.N)
+        self.phase_errors = np.asarray(opts["PhaseErrors"]).copy()
         for i, lmbda in enumerate(self.wavelengths):
             print(f"目前计算的波长是：{lmbda}")  # 输出当前波长
             if self.type == "DEMUX":#解复用
@@ -73,7 +70,7 @@ class Distribution:
             else:
                 raise ValueError("Invalid type. Please use 'DEMUX' or 'MUX'.")
 
-            simulation = Simulate(self.model, lmbda, _input, points=10000000,**self.kwargs)
+            simulation = Simulate(self.model, lmbda, _input, **opts)
             # 绘制并保存 inputField、slabField 和 arrayField ,outputField图像
             self.plot_field(simulation.inputField, "input", lmbda)
             self.plot_field(simulation.slabField, "slab", lmbda)

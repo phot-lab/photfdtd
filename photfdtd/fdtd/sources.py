@@ -10,6 +10,10 @@ Available sources:
 
 # other
 from math import pi, sin
+from numbers import Integral
+from functools import wraps
+import numpy as np
+from . import constants as const
 
 # typing
 from .typing_ import Tuple, Number, ListOrSlice, List
@@ -20,6 +24,71 @@ from .backend import backend as bd
 from .waveforms import *
 from .detectors import CurrentDetector
 from .conversions import *
+
+
+def _register_source(prepare):
+    """Publish a source only after its stencil and time profile are valid."""
+    @wraps(prepare)
+    def register(source, grid, x, y, z):
+        name = source.name
+        if source.grid is not None:
+            raise ValueError("This source has already been registered")
+        if name is not None and hasattr(grid, name):
+            raise ValueError(f"The grid already has an attribute named {name}")
+        if getattr(source, "polarization", "z") not in ("x", "y", "z"):
+            raise ValueError("Expected x, y or z polarization")
+        coordinates = []
+        for key, n in zip((x, y, z), grid.shape):
+            if isinstance(key, list):
+                if not key or any(not -n <= i < n for i in key):
+                    raise ValueError("Source index outside the grid")
+                key = [i % n for i in key]
+            else:
+                if key.step not in (None, 1):
+                    raise ValueError("Source slices require a unit step")
+                if any(i is not None and not -n <= i <= n for i in (key.start, key.stop)):
+                    raise ValueError("Source slice outside the grid")
+                start, stop, _ = key.indices(n)
+                if start >= n:
+                    raise ValueError("Source slice starts outside the grid")
+                key = slice(start, stop)
+            coordinates.append(key)
+        saved = vars(source).copy()
+        source.grid = grid
+        try:
+            prepare(source, grid, *coordinates)
+            if name is not None:
+                setattr(grid, name, source)
+        except Exception:
+            vars(source).clear()
+            vars(source).update(saved)
+            raise
+        grid.sources.append(source)
+    return register
+
+
+def _bind_time(source, grid):
+    """An integer period counts steps. A period in seconds is never rounded."""
+    dt = grid.time_step
+    seconds = source.period * dt if isinstance(source.period, Integral) else source.period
+    if not np.isfinite(seconds) or seconds <= 2 * dt:
+        raise ValueError("The source period must exceed two time steps")
+    source.period = seconds / dt
+    source.frequency = 1.0 / seconds
+    if source.pulse_type == "hanning" and source.cycle <= 0:
+        raise ValueError("Hann cycle count must be positive")
+    if source.pulse_type == "gaussian" and source.pulse_length <= 0:
+        raise ValueError("Gaussian power FWHM must be positive")
+
+
+def _wave(source, q):
+    t = q * source.grid.time_step
+    if source.pulse_type == "hanning":
+        return hanning(source.frequency, t, source.cycle, source.phase_shift)
+    if source.pulse_type == "gaussian":
+        return pulse_oscillation(source.frequency, t, source.pulse_length,
+                                 source.offset, source.phase_shift)
+    return sin(2 * pi * q / source.period + source.phase_shift)
 
 
 ## PointSource class
@@ -68,14 +137,15 @@ class PointSource:
             self.sim_amplitude = amplitude
         self.phase_shift = phase_shift
         self.name = name
-        self.pulse_type = pulse_type
+        self.pulse_type = pulse_type if pulse_type in ("gaussian", "hanning") else None
         self.cycle = cycle
-        self.frequency = 1.0 / period
-        self.hanning_dt = hanning_dt if hanning_dt is not None else 0.5 / self.frequency
+        self.frequency = None if isinstance(period, Integral) else 1.0 / period
+        self.hanning_dt = hanning_dt  # retained for old projects; the grid sets dt
         self.offset = offset
         self.pulse_length = pulse_length
         self.polarization = polarization
 
+    @_register_source
     def _register_grid(self, grid, x: Number, y: Number, z: Number):
         """Register a grid for the source.
 
@@ -90,44 +160,17 @@ class PointSource:
             Hence it should be placed at a single coordinate tuple
             int the grid.
         """
-        if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                print(f"The grid already has an attribute with name {self.name}")
-                return
-
-        self.grid = grid
-        self.grid.sources.append(self)
-
-
         try:
             (x,), (y,), (z,) = x, y, z
         except (TypeError, ValueError):
             raise ValueError("a point source should be placed on a single grid cell.")
         self.x, self.y, self.z = grid._handle_tuple((x, y, z))
-        self.period = grid._handle_time(self.period)
+        _bind_time(self, grid)
 
     def update_E(self):
         """Add the source to the electric field"""
         q = self.grid.time_steps_passed
-        # if pulse = hanning
-        if self.pulse_type == "hanning":
-            t1 = int(2 * pi / (self.frequency * self.hanning_dt / self.cycle))
-            if q < t1:
-                src = self.sim_amplitude * hanning(
-                    self.frequency, q * self.hanning_dt, self.cycle
-                )
-            else:
-                # src = - self.grid.E[self.x, self.y, self.z, 2]
-                src = 0
-        elif self.pulse_type == "gaussian":
-            src = self.sim_amplitude * pulse_oscillation(frequency=self.frequency, t=q * self.grid.time_step,
-                                    pulselength=self.pulse_length, offset=self.offset)
-
-        # if not pulse
-        else:
-            src = self.sim_amplitude * sin(2 * pi * q / self.period + self.phase_shift)
+        src = self.sim_amplitude * _wave(self, q)
         self._Epol = 'xyz'.index(self.polarization)
         # Scalar CUDA assignment may stage a CPU tensor and synchronize.
         # fill_ passes the same hard-source value as a kernel argument.
@@ -189,7 +232,7 @@ class LineSource:
             phase_shift: The phase offset of the source.
             waveform: "plane"代表平面波，“gaussian”代表高斯波形
             pulse_type: "gaussian"代表高斯脉冲 "hanning"代表汉宁脉冲 "none"或者其他任何输入代表不使用脉冲
-            pulse_length: 脉宽(对于高斯脉冲：半高全宽*sqrt(2))单位s
+            pulse_length: 脉宽(对于高斯脉冲：功率半高全宽)单位s
             offset: 脉冲中心时间 修改于23.5.14 单位s
             cycle: cycles for Hanning window pulse.
             polarization: 电场偏振方向 "x" "y" "z"
@@ -209,11 +252,12 @@ class LineSource:
         else:
             self.pulse_type = pulse_type
         self.cycle = cycle
-        self.frequency = 1.0 / period
+        self.frequency = None if isinstance(period, Integral) else 1.0 / period
         self.pulse_length = pulse_length
         self.offset = offset
         self.polarization = polarization
 
+    @_register_source
     def _register_grid(
             self, grid, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
     ):
@@ -230,28 +274,25 @@ class LineSource:
             Hence the source spans the diagonal of the cube
             defined by the slices in the grid.
         """
-        if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                print(f"The grid already has an attribute with name {self.name}")
-                return
-
-        self.grid = grid
-        self.grid.sources.append(self)
-
-
         self.x, self.y, self.z = self._handle_slices(x, y, z)
 
-        self.period = grid._handle_time(self.period)
+        _bind_time(self, grid)
 
         if self.waveform == "gaussian":
+            if all(min(v) == max(v) for v in (self.x, self.y, self.z)):
+                raise ValueError("A Gaussian line needs at least two distinct points")
             center = len(self.x) // 2
-            distance_sq = (
-                (bd.array(self.x) - self.x[center]) ** 2
-                + (bd.array(self.y) - self.y[center]) ** 2
-                + (bd.array(self.z) - self.z[center]) ** 2
-            )
+            if grid.nonuniform:
+                vectors = [grid.coordinates(k,"E"+self.polarization)[indices]
+                           for k,indices in enumerate((self.x,self.y,self.z))]
+                square = sum((v-.5*(v[0]+v[-1]))**2 for v in vectors)
+                distance_sq = bd.array(square/square.max(),dtype=bd.float)
+            else:
+                distance_sq = (
+                    (bd.array(self.x) - self.x[center]) ** 2
+                    + (bd.array(self.y) - self.y[center]) ** 2
+                    + (bd.array(self.z) - self.z[center]) ** 2
+                )
             # Preserve the original fourth-power spatial profile.
             self.profile = bd.exp(-(distance_sq ** 2) / (2 * (0.5 * distance_sq.max()) ** 2))
             self.profile /= self.profile.max()
@@ -350,12 +391,10 @@ class LineSource:
         m = max(abs(x1 - x0), abs(y1 - y0), abs(z1 - z0))
         if m < 2:
             raise ValueError("a LineSource should consist of at least two gridpoints")
-        # Transfer each coordinate vector once instead of synchronizing per point.
-        x = bd.array(bd.linspace(x0, x1, m, endpoint=False), bd.int).tolist()
-        y = bd.array(bd.linspace(y0, y1, m, endpoint=False), bd.int).tolist()
-        z = bd.array(bd.linspace(z0, z1, m, endpoint=False), bd.int).tolist()
-
-        return x, y, z
+        # Keep endpoints half-open and agree with the line detector. Integer
+        # arithmetic avoids duplicate or extra cells for GPU/FP32 arange.
+        return tuple([a + (b - a) * i // m for i in range(m)]
+                     for a, b in ((x0, x1), (y0, y1), (z0, z1)))
 
     @property
     def bandwidth(self):
@@ -367,23 +406,7 @@ class LineSource:
     def update_E(self):
         """Add the source to the electric field"""
         q = self.grid.time_steps_passed
-        # if pulse = "hanning"
-        if self.pulse_type == "hanning":
-            t1 = int(2 * pi / (self.frequency * self.pulse_length / self.cycle))
-            if q < t1:
-                vect = self.profile * hanning(
-                    self.frequency, q * self.pulse_length, self.cycle
-                )
-            else:
-                # src = - self.grid.E[self.x, self.y, self.z, 2]
-                vect = self.profile * 0
-        elif self.pulse_type == "gaussian":
-            vect = self.profile * pulse_oscillation(frequency=self.frequency, t=q * self.grid.time_step,
-                                                    pulselength=self.pulse_length, offset=self.offset)
-        # if not pulse_type
-        else:
-            vect = self.profile * sin(2 * pi * q / self.period + self.phase_shift)
-            # 要绘制光源图像只需绘制vect
+        vect = self.profile * _wave(self, q)
         self._Epol = 'xyz'.index(self.polarization)
         coordinates = tuple(self.x), tuple(self.y), tuple(self.z)
         if getattr(self, "_coordinates", None) != coordinates:
@@ -433,7 +456,7 @@ class PlaneSource:
             pulse_length: float = 39e-15,
             offset: float = 112e-15,
             real_EH_unit: bool = True,
-            axis: str = "y"
+            axis: str = "y", cycle: int = 5, direction: int = 1
     ):
         """Create a PlaneSource.
 
@@ -444,7 +467,7 @@ class PlaneSource:
             phase_shift: The phase offset of the source.
             waveform: "plane"代表平面波，“gaussian”代表高斯波形
             pulse_type: "gaussian"代表高斯脉冲 "hanning"代表汉宁脉冲 "none"或者其他任何输入代表不使用脉冲
-            pulse_length: 脉宽(对于高斯脉冲：半高全宽*sqrt(2))单位s
+            pulse_length: 脉宽(对于高斯脉冲：功率半高全宽)单位s
             offset: 脉冲中心时间 修改于23.5.14 单位s
             cycle: cycles for Hanning window pulse.
             polarization: Axis of E-field polarization ('x','y',or 'z')电场偏振方向 "x" "y" "z"
@@ -465,11 +488,16 @@ class PlaneSource:
             self.pulse_type = None
         else:
             self.pulse_type = pulse_type
-        self.frequency = 1.0 / period
+        self.frequency = None if isinstance(period, Integral) else 1.0 / period
         self.pulse_length = pulse_length
         self.offset = offset
+        if direction not in (-1, 1):
+            raise ValueError("Plane direction must be +1 or -1")
         self.axis = axis
+        self.direction = direction
+        self.cycle = cycle
 
+    @_register_source
     def _register_grid(
             self, grid, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
     ):
@@ -486,37 +514,63 @@ class PlaneSource:
             Hence the source spans the diagonal of the cube
             defined by the slices in the grid.
         """
-        if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                print(f"The grid already has an attribute with name {self.name}")
-                return
-
-        self.grid = grid
-        self.grid.sources.append(self)
-
         self.x, self.y, self.z = self._handle_slices(x, y, z)
 
-        self.period = grid._handle_time(self.period)
+        _bind_time(self, grid)
 
-        x = bd.arange(self.x.start, self.x.stop, 1) - (self.x.start + self.x.stop) // 2
-        y = bd.arange(self.y.start, self.y.stop, 1) - (self.y.start + self.y.stop) // 2
-        z = bd.arange(self.z.start, self.z.stop, 1) - (self.z.start + self.z.stop) // 2
-        xvec, yvec, zvec = bd.broadcast_arrays(
-            x[:, None, None], y[None, :, None], z[None, None, :]
-        )
-        _xvec = bd.array(xvec, float)
-        _yvec = bd.array(yvec, float)
-        _zvec = bd.array(zvec, float)
+        region = self.x, self.y, self.z
+        shape = tuple(s.stop - s.start for s in region)
+        axis = shape.index(1)
+        self.axis = "xyz"[axis]
+        self.profile = bd.ones(shape) * self.sim_amplitude
         if self.waveform == "gaussian":
-            sigma_x = max(0.5 * _xvec.max(), 1e-6)  # 避免除零
-            sigma_y = max(0.5 * _yvec.max(), 1e-6)
-            sigma_z = max(0.5 * _zvec.max(), 1e-6)
-            profile = bd.exp(-(_xvec ** 2 / (2 * sigma_x ** 2) + _yvec ** 2 / (2 * sigma_y ** 2) + _zvec ** 2 / (2 * sigma_z ** 2)))
-        else:
-            profile = bd.ones(_xvec.shape)
-        self.profile = self.sim_amplitude * profile
+            for i, size in enumerate(shape):
+                if size > 1:
+                    # Torch's default arange lives on the CPU. Place each
+                    # one-dimensional aperture weight with its field plane.
+                    samples = bd.array(np.arange(size), dtype=self.profile.dtype)
+                    coord = (samples - (size - 1) / 2.) / ((size - 1) / 4.)
+                    if grid.nonuniform:
+                        line = grid.coordinates(i,"E"+self.polarization)[region[i]]
+                        coord = bd.array((line-.5*(line[0]+line[-1]))*4/(line[-1]-line[0]),
+                                         dtype=self.profile.dtype)
+                    weight = bd.exp(-0.5 * coord ** 2)
+                    self.profile *= (weight / weight.max()).reshape(
+                        tuple(size if a == i else 1 for a in range(3)))
+        if type(self) is PlaneSource:
+            self._pair()
+
+    def _pair(self):
+        """Yee total-field interface for a normally incident plane wave.
+
+        The E correction samples incident H half a cell upstream and half
+        a step earlier. Its phase matches the discrete carrier dispersion.
+        A nonuniform aperture uses the local diagonal plane-wave admittance.
+        """
+        grid = self.grid
+        axis = "xyz".index(self.axis)
+        sign = self.direction * (1 if self._Epol == (axis + 1) % 3 else -1)
+        plane = [self.x, self.y, self.z]
+        index = plane[axis].start
+        if index < int(self.direction > 0) or index >= grid.shape[axis] - int(self.direction < 0):
+            raise ValueError("Leave one upstream cell for the magnetic plane-source correction")
+        self._electric_plane = tuple(plane) + (self._Epol,)
+        eps_inv = grid.inverse_permittivity_region(tuple(plane))[..., self._Epol]
+        upstream = index - int(self.direction > 0)
+        plane[axis] = slice(upstream, upstream + 1)
+        self._magnetic_plane = tuple(plane) + (self._Hpol,)
+        mu = grid._inverse_permeability
+        mu_inv = mu[0] if mu.shape == (1,) else mu[self._magnetic_plane]
+        step = grid.local_spacing(axis,max(0,index-1),min(grid.shape[axis],index+2))
+        courant = const.c * grid.time_step / step
+        velocity = (eps_inv * mu_inv) ** 0.5
+        argument = sin(pi / self.period) / (courant * velocity)
+        if float(argument.max()) >= 1:
+            raise ValueError("Plane-wave carrier is unresolved. Refine the normal spacing")
+        half_k = np.arcsin(argument) if isinstance(argument, np.ndarray) else argument.asin()
+        self._advance = half_k / (2 * pi * self.frequency) - 0.5 * grid.time_step
+        self._e_gain = courant * velocity
+        self._h_gain = sign * courant * mu_inv
 
     def _handle_slices(
             self, x: ListOrSlice, y: ListOrSlice, z: ListOrSlice
@@ -605,43 +659,32 @@ class PlaneSource:
 
         return x, y, z
 
-    # def update_E(self):
-    #     """Add the source to the electric field"""
-    #     q = self.grid.time_steps_passed
-    #     vect = self.profile * sin(2 * pi * q / self.period + self.phase_shift)
-    #     self.grid.E[self.x, self.y, self.z, self._Epol] = vect
-
     def update_E(self):
-        """Add the source to the electric field"""
         q = self.grid.time_steps_passed
-        # if pulse is "hanning"
-        if self.pulse_type == "hanning":
-            t1 = int(2 * pi / (self.frequency * self.pulse_length / self.cycle))
-            if q < t1:
-                vect = self.profile * hanning(
-                    self.frequency, q * self.pulse_length, self.cycle
-                )
-            else:
-                # src = - self.grid.E[self.x, self.y, self.z, 2]
-                vect = self.profile * 0
-        elif self.pulse_type == "gaussian":
-            vect = self.profile * pulse_oscillation(frequency=self.frequency, t=q * self.grid.time_step,
-                                                    pulselength=self.pulse_length, offset=self.offset)
-        # if not pulse_type
+        if not hasattr(self, "_e_gain"):
+            # Electric-only prescribed modal apertures and pre-pair archives.
+            self.grid.E[self.x, self.y, self.z, self._Epol] = self.profile * _wave(self, q)
+            return
+        t = q * self.grid.time_step + self._advance
+        omega = 2 * pi * self.frequency
+        if self.pulse_type == "gaussian":
+            t = t - self.offset
+            wave = bd.sin(-omega * t + self.phase_shift) * bd.exp(
+                -2 * log(2) * (t / self.pulse_length) ** 2)
+        elif self.pulse_type == "hanning":
+            wave = (0.5 * (1 - bd.cos(omega * t / self.cycle))
+                    * bd.sin(omega * t + self.phase_shift)
+                    * ((t >= 0) & (t < self.cycle / self.frequency)))
         else:
-            vect = self.profile * sin(2 * pi * q / self.period + self.phase_shift)
-            # 要绘制光源图像只需绘制vect
-        # do not use list indexing here, as this is much slower especially for torch backend
-        # DISABLED: self.grid.E[self.x, self.y, self.z, 2] = vect
-        self._Epol = 'xyz'.index(self.polarization)
-        # 与点光源和线光源（软源 soft source）不同，这应该是一个硬源 （hard source）
-        self.grid.E[self.x, self.y, self.z, self._Epol] = vect
+            wave = bd.sin(omega * t + self.phase_shift)
+        self.grid.E[self._electric_plane] += self.profile * self._e_gain * wave
 
     def update_H(self):
-        """Add the source to the magnetic field"""
-        q = self.grid.time_steps_passed
-        vect = self.profile * sin(2 * pi * q / self.period + self.phase_shift)
-        self.grid.H[self.x, self.y, self.z, self._Hpol] = vect
+        signal = self.profile * _wave(self, self.grid.time_steps_passed)
+        if hasattr(self, "_h_gain"):
+            self.grid.H[self._magnetic_plane] += self._h_gain * signal
+        else:
+            self.grid.H[self.x, self.y, self.z, self._Hpol] = signal
 
     def __repr__(self):
         return (
@@ -705,7 +748,8 @@ class SoftArbitraryPointSource:
     """
 
     def __init__(
-            self, waveform_array: ndarray, name: str = None, impedance: float = 0.0
+            self, waveform_array: ndarray, name: str = None, impedance: float = 0.0,
+            real_EH_unit: bool = False
     ):
         """Create
 
@@ -717,13 +761,18 @@ class SoftArbitraryPointSource:
         self.grid = None
         self.name = name
         self.current_detector = None
-        self.waveform_array = waveform_array
+        # Voltages stored by the detector and source are normalized by sqrt(eps0).
+        # User resistance is in ohms, current is normalized by sqrt(mu0).
+        self.waveform_array = worldE_to_simE(waveform_array) if real_EH_unit else waveform_array
+        if not np.isfinite(impedance) or impedance < 0:
+            raise ValueError("Impedance must be finite and nonnegative in ohms")
         self.impedance = impedance
         self.input_voltage = []  # voltage hard-imposed by the source
         self.source_voltage = []  #
         # "field" rather than "voltage" might be more meaningful
         # FIXME: these voltage time histories have a different dimensionality
 
+    @_register_source
     def _register_grid(self, grid, x: Number, y: Number, z: Number):
         """Register a grid for the source.
 
@@ -738,29 +787,16 @@ class SoftArbitraryPointSource:
             Hence it should be placed at a single coordinate tuple
             int the grid.
         """
-        if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                print(f"The grid already has an attribute with name {self.name}")
-                return
-
-        self.grid = grid
-        self.grid.sources.append(self)
-
-
         try:
             (x,), (y,), (z,) = x, y, z
         except (TypeError, ValueError):
             raise ValueError("a point source should be placed on a single grid cell.")
         self.x, self.y, self.z = grid._handle_tuple((x, y, z))
 
-        if self.name is not None:
-            self.name += "_I"
-        else:
-            self.name = None
-
-        self.current_detector = CurrentDetector(name=self.name)
+        probe_name = self.name + "_I" if self.name is not None else None
+        if probe_name is not None and hasattr(grid, probe_name):
+            raise ValueError(f"The grid already has an attribute named {probe_name}")
+        self.current_detector = CurrentDetector(name=probe_name)
         grid[x, y, z] = self.current_detector
 
     def update_E(self):
@@ -780,7 +816,7 @@ class SoftArbitraryPointSource:
             current = 0.0
 
         if self.impedance > 0:
-            source_resistive_voltage = self.impedance * current
+            source_resistive_voltage = self.impedance / const.eta0 * current
             output_voltage = input_voltage + source_resistive_voltage
         else:
             output_voltage = input_voltage
@@ -788,7 +824,8 @@ class SoftArbitraryPointSource:
         # right now, this does not compensate for the cell's permittivity!
 
         self.grid.E[self.x, self.y, self.z, 2] += (
-                output_voltage / self.grid.grid_spacing
+                output_voltage / (float(self.grid.cell_widths[2][self.z])
+                                  if self.grid.nonuniform else self.grid.grid_spacing_z)
         )
 
         self.input_voltage.append([[[input_voltage]]])

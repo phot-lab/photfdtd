@@ -1,4 +1,4 @@
-from .waveguide import Waveguide
+from .Waveguide import Waveguide
 
 class Aperture(Waveguide):
 	"""
@@ -7,7 +7,3 @@ class Aperture(Waveguide):
 	"""
 	def __init__(self,**kwargs):
 		super().__init__(**kwargs)
-	def index(self):
-		pass
-	def groupindex(self):
-		pass

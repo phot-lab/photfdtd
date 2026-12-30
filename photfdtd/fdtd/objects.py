@@ -37,7 +37,11 @@ class Object:
         """
         self.grid = None
         self.name = name
+        _materials.positive_min(permittivity, "permittivity")
         self.permittivity = bd.array(permittivity)
+        if self.permittivity.ndim > 4 or (self.permittivity.ndim == 4
+                                        and self.permittivity.shape[-1] not in (1, 3)):
+            raise ValueError("Only scalar and diagonal permittivities are supported")
         self.background_index = background_index
         self.priority = priority_matrix
 
@@ -64,42 +68,92 @@ class Object:
             y: the y-location of the object in the grid
             z: the z-location of the object in the grid
         """
-        if self.name is not None:
-            if not hasattr(grid, self.name):
-                setattr(grid, self.name, self)
-            else:
-                print(f"The grid already has an attribute with name {self.name}")
-                return
+        grid._check_cfl(self.permittivity)
+        if getattr(getattr(grid, "_symmetry", None), "media_ready", False):
+            raise ValueError("Register all mirrored materials before the first time step")
+        if self.grid is not None:
+            raise ValueError("This object has already been registered")
+        if self.name is not None and hasattr(grid, self.name):
+            raise ValueError(f"The grid already has an attribute with name {self.name}")
+        region = tuple(self._handle_slice(key, n) for key, n in zip((x, y, z), grid.shape))
+        extent = tuple(s.stop - s.start for s in region)
+        # Never change the existing rank or disable a previous loss term until
+        # all three inputs are known to fit the exact destination.
+        def check_shape(shape, target, label):
+            if len(shape) > len(target) or any(a != 1 and a != b for a, b in
+                                               zip(reversed(shape), reversed(target))):
+                raise ValueError(f"{label} shape {tuple(shape)} cannot broadcast to {target}")
 
-        self.grid = grid
-        self.grid.objects.append(self)
-
-        if self.permittivity.dtype is bd.complex:
-            self.grid.promote_dtypes_to_complex()
-
-
-
-        self.x = self._handle_slice(x, max_index=self.grid.Nx)
-        self.y = self._handle_slice(y, max_index=self.grid.Ny)
-        self.z = self._handle_slice(z, max_index=self.grid.Nz)
-
-        self.Nx = abs(self.x.stop - self.x.start)
-        self.Ny = abs(self.y.stop - self.y.start)
-        self.Nz = abs(self.z.stop - self.z.start)
-
-        # set the permittivity of the object
-        if bd.is_array(self.permittivity) and len(self.permittivity.shape) == 3:
-            self.permittivity = self.permittivity[:, :, :, None]
-        region = self.x, self.y, self.z
+        for field in ("permittivity", "conductivity"):
+            coefficient = getattr(self, field, None)
+            if coefficient is not None:
+                shape = tuple(coefficient.shape)
+                check_shape(shape + (1,) if len(shape) == 3 else shape, extent + (3,), field)
         priority = 1 if self.priority is None else self.priority
-        selected = priority > grid.priority[region]
+        if np.isscalar(priority):
+            if not np.isrealobj(priority) or not np.isfinite(priority):
+                raise ValueError("Material priority must be real and finite")
+        else:
+            if isinstance(grid.E, np.ndarray):
+                priority = np.asarray(priority)
+                if not np.isrealobj(priority):
+                    raise ValueError("Material priority must be real")
+                priority = priority.astype(grid.E.real.dtype, copy=False)
+            else:
+                import torch
+                priority = torch.as_tensor(priority, device=grid.E.device)
+                if priority.is_complex():
+                    raise ValueError("Material priority must be real")
+                if priority.is_floating_point():
+                    priority = priority.to(grid.E.real.dtype)
+            check_shape(priority.shape, extent, "priority")
+            if not (np.isfinite(float(priority.min())) and np.isfinite(float(priority.max()))):
+                raise ValueError("Material priority must be finite")
+        self.grid = grid
+        self.x, self.y, self.z = region
+        self.Nx, self.Ny, self.Nz = extent
+        if self.permittivity.ndim == 3:
+            self.permittivity = self.permittivity[..., None]
+        if self.name is not None:
+            setattr(grid, self.name, self)
+        grid.objects.append(self)
+        grid._refresh_planes = True
+        occupied = grid._priority_view(region, priority)
+        if grid._priority_mask is not None:
+            # Preserve scalar comparisons against the original field dtype
+            # even when Torch's default floating precision differs.
+            if isinstance(priority, (float, np.floating)):
+                if grid.E.element_size() == 4:
+                    priority = float(np.float32(priority))
+                else:
+                    priority = float(priority)
+            elif getattr(priority, "ndim", None) == 0 and hasattr(priority, "to"):
+                priority = priority.to(dtype=grid.E.real.dtype)
+        selected = priority > occupied
+        if grid._losses:
+            for obj in grid._losses:
+                common = tuple((max(a.start, b.start), min(a.stop, b.stop))
+                               for a, b in zip(region, obj.region))
+                if all(lo < hi for lo, hi in common):
+                    def relative(base):
+                        return tuple(slice(lo - r.start, hi - r.start)
+                                     for r, (lo, hi) in zip(base, common))
+                    obj.absorption_factor[relative(obj.region)][selected[relative(region)]] = 0
+        if isinstance(self, AbsorbingObject):
+            self._active = selected
+        if isinstance(occupied, np.ndarray):
+            np.copyto(occupied, priority, where=selected, casting="unsafe")
+        elif np.isscalar(priority):
+            occupied.masked_fill_(selected, priority)
+        else:
+            import torch
+            torch.where(selected, priority.to(occupied.dtype), occupied, out=occupied)
         if type(self) is Object and grid._material_ids is not None and getattr(grid.E, "is_cuda", False):
             import torch
             inverse = torch.ones_like(self.permittivity) / self.permittivity
             if _materials.assign(grid, region, selected, inverse):
                 self._compact_inverse = inverse
                 self.__dict__.pop("inverse_permittivity", None)
-                grid.priority[region] = selected
                 return
         material = grid.inverse_permittivity[region]
         if type(self) is Object and isinstance(material, np.ndarray):
@@ -115,13 +169,14 @@ class Object:
                 / self.permittivity
             )
             material[selected] = self.inverse_permittivity[selected]
-        # Preserve the existing overlap rule, which stores the winning mask.
-        grid.priority[region] = selected
 
     def _handle_slice(self, s: ListOrSlice, max_index: int = None) -> slice:
         if isinstance(s, list):
             if len(s) == 1:
-                return slice(s[0], s[0] + 1, None)
+                if not -max_index <= s[0] < max_index:
+                    raise IndexError("Object index outside the grid")
+                pos = s[0] % max_index
+                return slice(pos, pos + 1, None)
             raise IndexError(
                 "One can only use slices or single indices to index the grid for an Object"
             )
@@ -139,6 +194,8 @@ class Object:
                 stop = max_index
             if stop < 0:
                 stop = max_index + stop
+            if not 0 <= start < stop <= max_index:
+                raise ValueError("Object must cover a nonempty region inside the grid")
             return slice(start, stop, None)
         raise ValueError("Invalid grid indexing used for object")
 
@@ -195,7 +252,8 @@ class AbsorbingObject(Object):
     """ An absorbing object takes conductivity into account """
 
     def __init__(
-            self, permittivity: Tensorlike, conductivity: Tensorlike, name: str = None
+            self, permittivity: Tensorlike, conductivity: Tensorlike, name: str = None,
+            priority_matrix=None,
     ):
         """
         Args:
@@ -203,8 +261,10 @@ class AbsorbingObject(Object):
             conductivity: conductivity tensor (will introduce the loss)
             name: name of the object (will become available as attribute to the grid)
         """
-        super().__init__(permittivity, name)
+        super().__init__(permittivity, name, priority_matrix=priority_matrix)
         self.conductivity = bd.array(conductivity)
+        if not (float(self.conductivity.min()) >= 0 and np.isfinite(float(self.conductivity.max()))):
+            raise ValueError("Conductivity must be finite and nonnegative in S/m")
 
     def _register_grid(
             self, grid: Grid, x: slice = None, y: slice = None, z: slice = None
@@ -219,21 +279,15 @@ class AbsorbingObject(Object):
         """
         super()._register_grid(grid=grid, x=x, y=y, z=z)
 
-        conductivity = bd.asarray(self.conductivity)
-        while conductivity.ndim < self.inverse_permittivity.ndim:
+        conductivity = self.conductivity
+        if conductivity.ndim == 3:
             conductivity = conductivity[..., None]
-        self.conductivity = bd.broadcast_to(
-            conductivity, self.inverse_permittivity.shape
-        )
-
-        self.absorption_factor = (
-                0.5
-                * self.grid.courant_number
-                * self.inverse_permittivity
-                * self.conductivity
-                * self.grid.grid_spacing
-                * const.eta0
-        )
+        self.region = self.x, self.y, self.z
+        self.absorption_factor = (0.5 * grid.time_step / const.eps0
+                                  * self.inverse_permittivity * conductivity)
+        self.absorption_factor *= self._active[..., None]
+        del self._active
+        grid._losses.append(self)
 
     def update_E(self, curl_H):
         """custom update equations for inside the absorbing object

@@ -8,7 +8,7 @@ from .boundaries import PML, PeriodicBoundary
 
 
 @njit(cache=True, parallel=True, error_model="numpy")
-def _yee(target, field, inverse, nx, ny, nz, dx, dy, dz, scale, electric):
+def _yee(target, field, inverse, nx, ny, nz, dx, dy, dz, scale, electric, widths):
     """One writer per cell. Retain each division and the reference rounding."""
     plane = ny * nz
     step = -1 if electric else 1
@@ -22,9 +22,12 @@ def _yee(target, field, inverse, nx, ny, nz, dx, dy, dz, scale, electric):
         fx, fy, fz = field[cell, 0], field[cell, 1], field[cell, 2]
         # Center minus the forward neighbor incorporates the negative sign
         # in the H-field update. Outside the domain the derivative is zero.
-        cx = (fz - field[iy, 2]) / dy - (fy - field[iz, 1]) / dz
-        cy = (fx - field[iz, 0]) / dz - (fz - field[ix, 2]) / dx
-        cz = (fy - field[ix, 1]) / dx - (fx - field[iy, 0]) / dy
+        hx = dx if widths is None else widths[x]
+        hy = dy if widths is None else widths[nx+y]
+        hz = dz if widths is None else widths[nx+ny+z]
+        cx = (fz - field[iy, 2]) / hy - (fy - field[iz, 1]) / hz
+        cy = (fx - field[iz, 0]) / hz - (fz - field[ix, 2]) / hx
+        cz = (fy - field[ix, 1]) / hx - (fx - field[iy, 0]) / hy
         target[cell, 0] += scale * inverse[0 if uniform else 3 * cell] * cx
         target[cell, 1] += scale * inverse[0 if uniform else 3 * cell + 1] * cy
         target[cell, 2] += scale * inverse[0 if uniform else 3 * cell + 2] * cz
@@ -44,7 +47,7 @@ def _pml(target, field, eps, phi, decay, weight, axis, stride, extent,
         cell = point + (group * (extent - thickness) + offset) * stride
         pu = phi[point, 0] * decay[layer]
         pv = phi[point, 1] * decay[layer]
-        if (electric and layer > 0) or (not electric and layer + 1 < thickness):
+        if (electric and layer + offset > 0) or (not electric and layer + 1 < thickness):
             lo = cell - stride if electric else cell
             hi = lo + stride
             pu -= (field[hi, v] - field[lo, v]) * weight[layer] / spacing
@@ -58,7 +61,8 @@ def update(grid, target, field, eps, inverse, spacing, scale, electric):
     """Validate all raw array shapes before entering bounds-check-free kernels."""
     nx, ny, nz = grid.shape
     real = target.dtype.type
-    deltas = tuple(real(delta) for delta in spacing)
+    widths = _view(grid._widths[int(electric)]) if grid.nonuniform else None
+    deltas = tuple(real(delta[0] if grid.nonuniform else delta) for delta in spacing)
     faces = []
     for face in grid.boundaries:
         if isinstance(face, PeriodicBoundary):
@@ -82,12 +86,13 @@ def update(grid, target, field, eps, inverse, spacing, scale, electric):
                 or decay.shape != (thickness,) or weight.shape != (thickness,)):
             return False
         faces.append((phi.reshape(-1, 2), decay, weight, axis, stride, extent,
-                      face.high, electric, deltas[axis], real(scale if electric else -scale)))
+                      face.high, electric, real(getattr(face,"_spacing",deltas[axis])),
+                      real(scale if electric else -scale)))
 
     destination = target.reshape(-1, 3)
     source = field.reshape(-1, 3)
-    material = eps.reshape(-1, 3)
-    _yee(destination, source, inverse.reshape(-1), nx, ny, nz, *deltas, real(scale), electric)
+    material = np.broadcast_to(inverse, target.shape).reshape(-1, 3)
+    _yee(destination, source, inverse.reshape(-1), nx, ny, nz, *deltas, real(scale), electric,widths)
     for face in faces:
         if isinstance(face, PeriodicBoundary):
             if electric:

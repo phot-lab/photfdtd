@@ -1,0 +1,1 @@
+{"id":"4b3a85349c7741ba83ac36214308e72e","name":"S · fine","created":1798425478.4959097,"status":"completed","step":3066,"steps":3066,"elapsed_s":44.531,"min_available_mib":896,"pause_count":0,"backend":"numpy","error":null,"estimated_mib":302,"initial_available_mib":1808,"memory_confirmed":false,"kind":"smatrix","ports":2}

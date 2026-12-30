@@ -25,8 +25,7 @@ def _grid_order(shape):
         start = offset + left.size + right.size
         order[start:start + block.shape[1]] = block[middle]
 
-    # x uses unit stride across row boundaries. Reserve its seam and a
-    # central row for the final separator so the two interiors stay apart.
+    # Seed nested dissection with a central row and a possible periodic seam.
     middle = shape[0] // 2
     top, bottom = cells[:middle, 1:], cells[middle + 1:, 1:]
     visit(top, 0)
@@ -71,9 +70,19 @@ def _checked_pml_modes(P, sigma, initial, neigs):
 
 def solve(P, beta_trial, E_trial=None, neigs=1):
     """Return propagation constants and transverse fields nearest beta_trial."""
+    if (P.shape[0] != P.shape[1] or P.shape[0] % 2 or not isinstance(neigs,(int,np.integer))
+            or not 1 <= neigs < P.shape[0]-1):
+        raise ValueError("Expected a square two-component operator and 1 <= neigs < size-1")
+    if not np.isfinite(beta_trial):
+        raise ValueError("beta_trial must be finite")
     sigma = complex(beta_trial) ** 2
     if sigma.imag == 0:
         sigma = sigma.real
+
+    elif P.dtype.kind != "c":
+        # ARPACK's real-matrix complex shift selects the real part of the
+        # resolvent, not necessarily the eigenvalues closest to the target.
+        P = P.astype(np.complex128)
 
     modes = None
     if getattr(P, "_photfdtd_sparse_coupling", False):
@@ -99,59 +108,75 @@ def solve(P, beta_trial, E_trial=None, neigs=1):
         modes = linalg.eigs(P, neigs, sigma=sigma, v0=E_trial, OPinv=inverse)
 
     beta_squared, fields = modes
+    for value, vector in zip(beta_squared, fields.T):
+        norm = np.linalg.norm(vector)
+        scale = abs(value)*norm
+        error = np.linalg.norm(P @ vector - value*vector)
+        if not (np.isfinite(scale) and scale > 0 and error <= 1.e-7*scale):
+            raise RuntimeError("Mode failed the original Maxwell operator residual check")
     Ex, Ey = np.split(fields, 2)
     return np.sqrt(beta_squared), Ex.T, Ey.T
 
 
 def solve_fancy(P, beta_trial, E_trial=None, neigs=1):
-    """
-    Solves eigenproblem with fancier tools
-    """
+    """Optional serial SLEPc solve with the same vector ordering as solve()."""
     from petsc4py import PETSc
     from slepc4py import SLEPc
 
-    t = time.time()
+    if P.shape[0] != P.shape[1] or P.shape[0] % 2 or not 0 < neigs < P.shape[0]:
+        raise ValueError("Expected a square two-component eigenproblem and a valid mode count")
+    scalar = PETSc.ScalarType
+    complex_build = np.issubdtype(scalar, np.complexfloating)
+    target = beta_trial**2
+    if not complex_build and (np.iscomplexobj(P.data) or np.imag(target) != 0 or
+                              (E_trial is not None and np.iscomplexobj(E_trial))):
+        raise ValueError("Use a complex PETSc build for complex fields, PML or target")
+    csr = P.tocsr()
+    # PETSc AIJ expects CSR. The usual SciPy shift-invert path often
+    # supplies CSC; reinterpreting its indptr silently solves P transpose.
+    arrays = (csr.indptr.astype(PETSc.IntType, copy=False),
+              csr.indices.astype(PETSc.IntType, copy=False),
+              csr.data.astype(scalar, copy=False))
+    matrix = PETSc.Mat().createAIJ(size=P.shape, csr=arrays, comm=PETSc.COMM_SELF)
+    solver = SLEPc.EPS().create(comm=PETSc.COMM_SELF)
+    real = matrix.createVecRight()
+    imag = None if complex_build else real.duplicate()
+    seed = None
+    try:
+        solver.setOperators(matrix)
+        solver.setProblemType(SLEPc.EPS.ProblemType.NHEP)
+        solver.setDimensions(nev=neigs)
+        if E_trial is not None:
+            trial = np.asarray(E_trial, dtype=scalar).reshape(-1)
+            if trial.size != P.shape[0]:
+                raise ValueError("Initial field size does not match the operator")
+            seed = PETSc.Vec().createWithArray(trial, comm=PETSc.COMM_SELF)
+            solver.setInitialSpace([seed])
+        solver.setTarget(target if complex_build else float(np.real(target)))
+        solver.setWhichEigenpairs(SLEPc.EPS.Which.TARGET_MAGNITUDE)
+        solver.solve()
+        if solver.getConverged() < neigs:
+            raise RuntimeError("SLEPc did not converge for all requested modes")
 
-    # convert eigenproblem into a form that petsc can understand
-    fancy_P = PETSc.Mat().createAIJ(size=P.shape,
-                                    csr=(P.indptr, P.indices,
-                                         P.data))
-
-    # initalise solver object
-    E = SLEPc.EPS();
-    E.create()
-
-    # lets set the solver options
-    E.setOperators(fancy_P)
-    E.setProblemType(SLEPc.EPS.ProblemType.NHEP)
-    E.setDimensions(nev=neigs)
-    if E_trial != None:
-        E.setInitialSpace(E_trial)
-
-    # now we set up the spectral region to look in 	
-    E.setTarget(beta_trial ** 2)
-    E.setWhichEigenpairs(7)  # look for closest in absoult value
-
-    # beta_trial**2)
-    print('Solving eigenmodes using fancy solver')
-    E.solve()
-
-    # now we can start unpacking
-    nconv = E.getConverged()
-    beta = []
-    Ex = []
-    Ey = []
-    vr, wr = fancy_P.getVecs()
-    vi, wi = fancy_P.getVecs()
-    for i in range(nconv):
-        beta.append(E.getEigenpair(i, vr, vi) ** 0.5)
-        # beta.append(E.getEigenvalue(i)**0.5)
-        Exr, Eyr = np.split(np.array(vr), 2)
-        Exi, Eyi = np.split(np.array(vi), 2)
-        Ex.append(Exr + 1j * Exi)
-        Ey.append(Eyr + 1j * Eyi)
-
-    E.destroy()
-    fancy_P.destroy()
-
-    return beta, Ex, Ey
+        beta, Ex, Ey = [], [], []
+        for i in range(neigs):
+            if complex_build:
+                eigenvalue = solver.getEigenpair(i, real)
+                vector = real.getArray(readonly=True).copy()
+            else:
+                eigenvalue = solver.getEigenpair(i, real, imag)
+                vector = real.getArray(readonly=True) + 1j*imag.getArray(readonly=True)
+            error = np.linalg.norm(P @ vector - eigenvalue*vector)
+            scale = abs(eigenvalue)*np.linalg.norm(vector)
+            if not (np.isfinite(scale) and scale > 0 and error <= 1.e-7*scale):
+                raise RuntimeError("SLEPc mode failed the original Maxwell operator residual check")
+            beta.append(np.sqrt(complex(eigenvalue)))
+            x, y = np.split(vector, 2)
+            Ex.append(x)
+            Ey.append(y)
+        return beta, Ex, Ey
+    finally:
+        solver.destroy()
+        for item in (seed, imag, real, matrix):
+            if item is not None:
+                item.destroy()

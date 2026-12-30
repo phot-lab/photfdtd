@@ -1,4 +1,5 @@
 from .waveguide import Waveguide
+import numpy as np
 import photfdtd.fdtd.backend as bd
 
 
@@ -34,78 +35,29 @@ class Sbend(Waveguide):
         xlength, width, x= grid._handle_unit([xlength, width, x], grid_spacing=grid._grid.grid_spacing_x)
         ylength, y = grid._handle_unit([ylength, y], grid_spacing=grid._grid.grid_spacing_y)
         zlength, z = grid._handle_unit([zlength, z], grid_spacing=grid._grid.grid_spacing_z)
-        if not center_postion:
-            x, y, z = x + xlength / 2 - width / 2, y, z + zlength / 2
-        if not direction:
-            if xlength < 0:
-                direction = -1
-            else:
-                direction = 1
+        if direction is None:
+            direction = -1 if xlength < 0 else 1
+        xlength = abs(xlength)
+        if direction not in (-1, 1) or not 0 < width <= xlength or zlength < 1:
+            raise ValueError("An S-bend requires direction +1 or -1 and a resolved width and length")
         self.direction = direction
-        super().__init__(abs(xlength), ylength, zlength, x, y, z, width, name, refractive_index, grid=grid, priority=priority)
+        if not center_postion:
+            if x is None or z is None:
+                raise ValueError("Specify x and z for an entrance-centred S-bend")
+            # Already integer cell coordinates. Passing a float to Waveguide
+            # here would convert the coordinates from metres a second time.
+            x = x - width//2 - (xlength-width if direction < 0 else 0) + xlength//2
+            z = z + zlength//2
+        super().__init__(xlength, ylength, zlength, x, y, z, width, name, refractive_index, grid=grid, priority=priority)
 
     def _compute_permittivity(self):
-        """
-        """
-        z = bd.linspace(0, self.zlength, self.zlength)
-        x = bd.linspace(0, self.xlength, self.xlength)
-        Z, X = bd.meshgrid(z, x, indexing="ij")  # indexing = 'ij'很重要
-        m = bd.zeros((self.xlength, self.ylength, self.zlength))
-
-        if self.direction == 1:
-            # direction=1, 波导方向从左下到右上
-            m1 = (
-                    X
-                    <= 0.5 * (self.xlength - self.width) * bd.sin((Z / self.zlength - 0.5) * bd.pi)
-                    + int(self.width / 2 + 0.5)
-                    + self.xlength / 2
-            )
-            # 上下翻转
-            m2 = bd.flipud(m1)
-            # 左右翻转
-            m2 = bd.fliplr(m2)
-
-            # m2 = (
-            #         X
-            #         <= 0.5 * (self.xlength - self.width) * bd.sin((Z / self.zlength - 0.5) * bd.pi)
-            #         - int(self.width / 2 + 0.5)
-            #         + self.xlength / 2
-            # )
-
-            # m2 = (
-            #     X
-            #     >= 0.5 * (self.xlength - self.width) * bd.sin((Z / self.zlength - 0.5) * bd.pi)
-            #     - self.width / 2
-            #     + self.xlength / 2
-            # )
-        elif self.direction == -1:
-            # direction=-1, 波导方向从左上到右下
-            m1 = (
-                    X
-                    <= -0.5 * (self.xlength - self.width) * bd.sin((Z / self.zlength - 0.5) * bd.pi)
-                    + int(self.width / 2 + 0.5)
-                    + self.xlength / 2
-            )
-            # 上下翻转
-            m2 = bd.flipud(m1)
-            # 左右翻转
-            m2 = bd.fliplr(m2)
-            # m2 = (
-            #     X
-            #     >= -0.5 * (self.xlength - self.width) * bd.sin((Z / self.zlength - 0.5) * bd.pi)
-            #     - self.width / 2
-            #     + self.xlength / 2
-            # )
-        else:
-            raise RuntimeError("Unknown direction")
-
-        for i in range(self.zlength):
-            for j in range(self.xlength):
-                if m1[i, j] == m2[i, j]:
-                    m[j, :, i] = True
-
-        permittivity = bd.ones((self.xlength, self.ylength, self.zlength))
-        permittivity += m[:, :] * (self.refractive_index ** 2 - 1)
-        permittivity += (1 - m[:, :]) * (self.background_index ** 2 - 1)
-
-        self.permittivity = permittivity
+        # Preserve the specified transverse width at every z sample.
+        u = np.linspace(0., 1., self.zlength)
+        offset = np.rint(.5*(self.xlength-self.width)*(1-np.cos(np.pi*u))).astype(int)
+        if self.direction < 0:
+            offset = self.xlength-self.width-offset
+        x = np.arange(self.xlength)[:, None, None]
+        mask = (x >= offset) & (x < offset+self.width)
+        self._material_mask = bd.array(mask) != 0
+        self.permittivity = bd.ones((self.xlength, self.ylength, self.zlength))*self.background_index**2
+        self.permittivity += self._material_mask*(self.refractive_index**2-self.background_index**2)

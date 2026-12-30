@@ -1,0 +1,1 @@
+{"id":"9dd4f2a4fa984b05bb981b333673e35f","name":"S · straight","created":1798425417.0697024,"status":"completed","step":2300,"steps":2300,"elapsed_s":13.234,"min_available_mib":1465,"pause_count":0,"backend":"numpy","error":null,"estimated_mib":277,"initial_available_mib":1527,"memory_confirmed":false,"kind":"smatrix","ports":2}

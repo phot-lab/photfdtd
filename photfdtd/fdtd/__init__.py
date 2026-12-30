@@ -1,7 +1,7 @@
 """ Based on the Python 3D FDTD Simulator written by Floris Laporte"""
 
 from .grid import Grid
-from .sources import PointSource, LineSource, PlaneSource
+from .sources import PointSource, LineSource, PlaneSource, SoftArbitraryPointSource
 from .detectors import LineDetector, BlockDetector, CurrentDetector
 from .objects import Object, AbsorbingObject, AnisotropicObject
 from .boundaries import PeriodicBoundary, PML

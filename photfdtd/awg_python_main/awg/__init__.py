@@ -14,15 +14,15 @@ from .AWG import (
 )
 
 from .Field import Field
-from .aperture import Aperture
-from .waveguide import Waveguide
+from .Aperture import Aperture
+from .Waveguide import Waveguide
 from .simulation_options import SimulationOptions
-from .simulate import Simulate
-from .spectrum import Spectrum
+from .Simulate import Simulate
+from .Spectrum import Spectrum
 from .spectral_analysis import  Analyse
 from .plotfield import plotfield
 from .material import *
-from .material.material import Material
+from .material.Material import Material
 from .material.dispersion import dispersion
 from .distribution import Distribution
 from .AWG import AWG

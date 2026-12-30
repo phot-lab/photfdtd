@@ -2,7 +2,7 @@ from .core import *
 import matplotlib.pyplot as plt
 import numpy as np
 from . import *
-from .field import Field
+from .Field import Field
 
 
 def plotfield(X, Y=[], **kwargs):
